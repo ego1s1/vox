@@ -741,6 +741,8 @@ struct AudioRecorder {
     static constexpr int    kNumBuffers   = 4;
     static constexpr UInt32 kBufferFrames = 320;  // 20 ms per buffer
     static constexpr double kSampleRate   = 16000.0;
+    static constexpr size_t kMaxSamples   = 16000 * 300;  // 5 min safety cap
+    static constexpr int    kBands        = 9;
 
     std::mutex          dispose_mu;   // serializes async dispose vs next start (0 ms on stop!)
     AudioQueueRef       queue = nullptr;
@@ -749,6 +751,7 @@ struct AudioRecorder {
     std::vector<float>  pcm;
     std::atomic<bool>   active{false};
     std::atomic<float>  live_level{0.0f};
+    std::atomic<float>  live_bands[kBands]{};
     uint64_t            active_sid = 0;
 
     static void callback(void * user_data,
@@ -761,17 +764,55 @@ struct AudioRecorder {
         if (buf->mAudioDataByteSize > 0) {
             const auto * samples = static_cast<const float *>(buf->mAudioData);
             size_t count         = buf->mAudioDataByteSize / sizeof(float);
-            double sum_sq        = 0.0;
+
+            // Real-time 9-band energy + transient analyzer (zero alloc, < 0.02 ms)
+            double sum_sq  = 0.0;
+            double diff_sq = 0.0;
+            float  sub[5]{};
+            size_t chunk = std::max<size_t>(1, count / 5);
             for (size_t i = 0; i < count; ++i) {
                 float s = samples[i];
-                sum_sq += static_cast<double>(s) * static_cast<double>(s);
+                double sq = static_cast<double>(s) * static_cast<double>(s);
+                sum_sq += sq;
+                if (i > 0) {
+                    double d = static_cast<double>(s - samples[i - 1]);
+                    diff_sq += d * d;
+                }
+                size_t bi = std::min<size_t>(4, i / chunk);
+                sub[bi] += static_cast<float>(sq);
             }
-            float rms  = count > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count))) : 0.0f;
-            float norm = std::min(1.0f, std::pow(rms * 9.5f, 0.72f));
+            float inv_n = count > 0 ? 1.0f / static_cast<float>(count) : 0.0f;
+            float rms   = std::sqrt(static_cast<float>(sum_sq) * inv_n);
+            float hi    = std::sqrt(static_cast<float>(diff_sq) * inv_n);
+            float norm  = std::min(1.0f, std::pow(rms * 11.5f, 0.65f));
+            float hnorm = std::min(1.0f, std::pow(hi * 14.0f, 0.68f));
             self->live_level.store(norm, std::memory_order_relaxed);
 
+            float e[5];
+            for (int k = 0; k < 5; ++k) {
+                float r = std::sqrt(sub[k] / static_cast<float>(chunk));
+                e[k]    = std::min(1.0f, std::pow(r * 12.0f, 0.65f));
+            }
+            // Symmetric-yet-organic 9-band spread: bass/body in center, crisp transients on edges
+            float b[kBands] = {
+                0.35f * e[0] + 0.65f * hnorm,
+                0.55f * e[1] + 0.45f * hnorm,
+                0.70f * e[2] + 0.30f * norm,
+                0.65f * e[3] + 0.35f * norm,
+                0.80f * norm + 0.20f * e[2],
+                0.65f * e[4] + 0.35f * norm,
+                0.70f * e[1] + 0.30f * norm,
+                0.55f * e[3] + 0.45f * hnorm,
+                0.35f * e[4] + 0.65f * hnorm,
+            };
+            for (int k = 0; k < kBands; ++k) {
+                self->live_bands[k].store(std::min(1.0f, b[k]), std::memory_order_relaxed);
+            }
+
             std::lock_guard<std::mutex> lk(self->pcm_mu);
-            self->pcm.insert(self->pcm.end(), samples, samples + count);
+            if (self->pcm.size() + count <= kMaxSamples) {
+                self->pcm.insert(self->pcm.end(), samples, samples + count);
+            }
         }
         if (self->active.load(std::memory_order_acquire)) {
             AudioQueueEnqueueBuffer(q, buf, 0, nullptr);
@@ -790,6 +831,9 @@ struct AudioRecorder {
             pcm.reserve(240000);
         }
         live_level.store(0.0f, std::memory_order_relaxed);
+        for (int k = 0; k < kBands; ++k) {
+            live_bands[k].store(0.0f, std::memory_order_relaxed);
+        }
 
         AudioStreamBasicDescription fmt{};
         fmt.mSampleRate       = kSampleRate;
@@ -917,6 +961,8 @@ InputTarget detect_focused_target(std::string * app_name_out) {
     if (!sys) {
         return InputTarget::MaybeEditable;
     }
+    // Hard 15 ms timeout so a busy/hung Electron or browser tab can never stall paste
+    AXUIElementSetMessagingTimeout(sys, 0.015f);
 
     if (app_name_out && app_name_out->empty()) {
         CFTypeRef app_ref = nullptr;
@@ -1051,6 +1097,7 @@ void play_blip(bool start_sound, bool enabled, float volume) {
     NSString * name = start_sound ? @"Tink" : @"Pop";
     NSSound * s     = [NSSound soundNamed:name];
     if (s) {
+        [s stop];
         s.volume = volume;
         [s play];
     }
@@ -1123,17 +1170,35 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
 }  // namespace
 
 // ============================================================================
-// Pure Monochrome Black-and-White 60fps Audio-Reactive Floating Pill HUD
+// Pure Monochrome Black-and-White Spring-Physics 9-Band Animated HUD
 // ============================================================================
+
+enum class HudMode {
+    Hidden,
+    Recording,
+    Processing,
+    Copied,
+    Closing,
+};
 
 @interface VoxHudView : NSView {
 @public
-    float _bars[7];
-    float _phase;
-    BOOL  _processing;
-    BOOL  _locked;
+    float   _barPos[9];
+    float   _barVel[9];
+    float   _scale;
+    float   _scaleVel;
+    float   _opacity;
+    float   _rimFlash;
+    float   _aura;
+    float   _phase;
+    float   _checkProg;
+    HudMode _mode;
+    BOOL    _locked;
 }
-- (void)tickWithLevel:(float)level processing:(BOOL)processing locked:(BOOL)locked;
+- (void)beginEnterLocked:(BOOL)locked;
+- (void)beginCopied;
+- (void)beginClose;
+- (BOOL)tickWithBands:(const float *)bands level:(float)level mode:(HudMode)mode locked:(BOOL)locked;
 @end
 
 @implementation VoxHudView
@@ -1142,8 +1207,17 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
     self = [super initWithFrame:frame];
     if (self) {
         self.wantsLayer = YES;
-        for (int i = 0; i < 7; ++i) {
-            _bars[i] = 0.16f;
+        _scale          = 0.72f;
+        _scaleVel       = 0.0f;
+        _opacity        = 0.0f;
+        _rimFlash       = 0.0f;
+        _aura           = 0.0f;
+        _phase          = 0.0f;
+        _checkProg      = 0.0f;
+        _mode           = HudMode::Hidden;
+        for (int i = 0; i < 9; ++i) {
+            _barPos[i] = 0.14f;
+            _barVel[i] = 0.0f;
         }
     }
     return self;
@@ -1153,71 +1227,233 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
     return NO;
 }
 
-- (void)tickWithLevel:(float)level processing:(BOOL)processing locked:(BOOL)locked {
-    _processing = processing;
-    _locked     = locked;
-    _phase += processing ? 0.28f : 0.14f;
-
-    static constexpr float kProfile[7] = {0.38f, 0.66f, 0.90f, 1.00f, 0.90f, 0.66f, 0.38f};
-    for (int i = 0; i < 7; ++i) {
-        float target;
-        if (processing) {
-            float wave = 0.5f + 0.5f * std::sin(_phase - static_cast<float>(i) * 0.65f);
-            target     = 0.20f + 0.65f * wave * kProfile[i];
-        } else {
-            float idle = 0.16f + 0.06f * (0.5f + 0.5f * std::sin(_phase + static_cast<float>(i) * 0.85f));
-            float mod  = 0.78f + 0.22f * std::sin(_phase * 1.9f + static_cast<float>(i) * 1.35f);
-            target     = std::min(1.0f, idle + level * 0.86f * kProfile[i] * mod);
+- (void)beginEnterLocked:(BOOL)locked {
+    _locked = locked;
+    if (_mode == HudMode::Hidden || _mode == HudMode::Closing) {
+        _scale    = 0.70f;
+        _scaleVel = 4.6f;  // punchy spring pop!
+        _opacity  = 0.0f;
+        _rimFlash = 1.0f;
+        for (int i = 0; i < 9; ++i) {
+            _barPos[i] = 0.12f;
+            _barVel[i] = 1.8f + 0.5f * std::sin(static_cast<float>(i) * 0.9f);
         }
-        float alpha = (target > _bars[i]) ? 0.48f : 0.24f;
-        _bars[i] += (target - _bars[i]) * alpha;
+    } else {
+        _rimFlash = 0.75f;
     }
+    _mode      = HudMode::Recording;
+    _checkProg = 0.0f;
+}
+
+- (void)beginCopied {
+    _mode      = HudMode::Copied;
+    _checkProg = 0.0f;
+    _rimFlash  = 1.0f;
+    _scaleVel += 2.2f;
+}
+
+- (void)beginClose {
+    if (_mode != HudMode::Hidden) {
+        _mode = HudMode::Closing;
+    }
+}
+
+- (BOOL)tickWithBands:(const float *)bands level:(float)level mode:(HudMode)mode locked:(BOOL)locked {
+    constexpr float dt = 1.0f / 60.0f;
+    _mode              = mode;
+    _locked            = locked;
+    _phase += (mode == HudMode::Processing) ? 0.36f : 0.15f;
+
+    // Spring-damper for capsule scale
+    float targetScale = (mode == HudMode::Closing) ? 0.78f : (1.0f + 0.035f * level);
+    float stiffness   = (mode == HudMode::Closing) ? 260.0f : 360.0f;
+    float damping     = (mode == HudMode::Closing) ? 24.0f : 21.0f;
+    float acc         = (targetScale - _scale) * stiffness - _scaleVel * damping;
+    _scaleVel += acc * dt;
+    _scale = std::clamp(_scale + _scaleVel * dt, 0.55f, 1.18f);
+
+    // Opacity + specular rim flash + voice-driven white aura
+    float targetAlpha = (mode == HudMode::Closing) ? 0.0f : 1.0f;
+    _opacity += (targetAlpha - _opacity) * ((mode == HudMode::Closing) ? 0.28f : 0.34f);
+    _rimFlash *= 0.88f;
+    float targetAura = (mode == HudMode::Recording) ? level : ((mode == HudMode::Processing) ? 0.55f : 0.35f);
+    _aura += (targetAura - _aura) * 0.22f;
+
+    if (mode == HudMode::Copied) {
+        _checkProg = std::min(1.0f, _checkProg + dt * 5.8f);
+    }
+
+    // Per-bar spring physics (independent velocity per band for punchy tactile motion)
+    static constexpr float kEnvelope[9] = {0.36f, 0.58f, 0.80f, 0.94f, 1.00f, 0.94f, 0.80f, 0.58f, 0.36f};
+    for (int i = 0; i < 9; ++i) {
+        float target = 0.14f;
+        if (mode == HudMode::Processing) {
+            float d    = std::fabs(static_cast<float>(i) - 4.0f);
+            float wave = 0.5f + 0.5f * std::sin(_phase * 1.35f - d * 0.95f);
+            target     = 0.18f + 0.78f * wave * kEnvelope[i];
+        } else if (mode == HudMode::Recording) {
+            float breathe = 0.12f + 0.055f * (0.5f + 0.5f * std::sin(_phase + static_cast<float>(i) * 0.75f));
+            float energy  = bands ? bands[i] : level;
+            float flutter = 0.84f + 0.16f * std::sin(_phase * 2.2f + static_cast<float>(i) * 1.7f);
+            target        = std::min(1.0f, breathe + energy * 0.92f * kEnvelope[i] * flutter);
+        } else {
+            target = 0.10f;
+        }
+        float k    = (target > _barPos[i]) ? 420.0f : 190.0f;
+        float c    = (target > _barPos[i]) ? 20.0f : 16.0f;
+        float bAcc = (target - _barPos[i]) * k - _barVel[i] * c;
+        _barVel[i] += bAcc * dt;
+        _barPos[i] = std::clamp(_barPos[i] + _barVel[i] * dt, 0.08f, 1.05f);
+    }
+
     [self setNeedsDisplay:YES];
+    return !(mode == HudMode::Closing && _opacity < 0.015f);
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void) dirtyRect;
-    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
-    CGRect b         = NSRectToCGRect(self.bounds);
-    CGRect pill      = CGRectInset(b, 1.0, 1.0);
-    CGFloat radius   = pill.size.height * 0.5;
-    CGPathRef path   = CGPathCreateWithRoundedRect(pill, radius, radius, nullptr);
-
-    // Pure matte black pill
-    CGContextSaveGState(ctx);
-    CGContextAddPath(ctx, path);
-    CGContextSetRGBFillColor(ctx, 0.05, 0.05, 0.05, 0.94);
-    CGContextFillPath(ctx);
-
-    // Crisp monochrome white hairline border (brighter when hands-free locked)
-    CGContextAddPath(ctx, path);
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, _locked ? 0.42 : 0.18);
-    CGContextSetLineWidth(ctx, _locked ? 1.25 : 0.85);
-    CGContextStrokePath(ctx);
-    CGContextRestoreGState(ctx);
-    CGPathRelease(path);
-
-    // 7 pure-white rounded waveform bars
-    constexpr int     kBars = 7;
-    constexpr CGFloat kBarW = 3.0;
-    constexpr CGFloat kGap  = 4.0;
-    CGFloat totalW          = kBars * kBarW + (kBars - 1) * kGap;
-    CGFloat startX          = (b.size.width - totalW) * 0.5;
-    CGFloat maxH            = b.size.height - 11.0;
-
-    for (int i = 0; i < kBars; ++i) {
-        CGFloat h   = std::max<CGFloat>(3.0, maxH * static_cast<CGFloat>(_bars[i]));
-        CGFloat x   = startX + i * (kBarW + kGap);
-        CGFloat y   = (b.size.height - h) * 0.5;
-        CGRect rect = CGRectMake(x, y, kBarW, h);
-        CGPathRef p = CGPathCreateWithRoundedRect(rect, kBarW * 0.5, kBarW * 0.5, nullptr);
-
-        CGFloat alpha = _processing ? (0.45 + 0.55 * _bars[i]) : (0.68 + 0.32 * _bars[i]);
-        CGContextAddPath(ctx, p);
-        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, alpha);
-        CGContextFillPath(ctx);
-        CGPathRelease(p);
+    if (_opacity <= 0.005f) {
+        return;
     }
+
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGRect bounds    = NSRectToCGRect(self.bounds);
+    CGFloat cx       = bounds.size.width * 0.5;
+    CGFloat cy       = bounds.size.height * 0.5;
+
+    // Slight vertical spring lift tied to scale/opacity
+    CGFloat liftY = (1.0f - _opacity) * -6.0f;
+
+    CGContextSaveGState(ctx);
+    CGContextSetAlpha(ctx, _opacity);
+    CGContextTranslateCTM(ctx, cx, cy + liftY);
+    CGContextScaleCTM(ctx, _scale, _scale);
+    CGContextTranslateCTM(ctx, -cx, -cy);
+
+    constexpr CGFloat kPillW = 112.0;
+    constexpr CGFloat kPillH = 32.0;
+    CGRect pill              = CGRectMake(cx - kPillW * 0.5, cy - kPillH * 0.5, kPillW, kPillH);
+    CGFloat radius           = kPillH * 0.5;
+    CGPathRef pillPath       = CGPathCreateWithRoundedRect(pill, radius, radius, nullptr);
+
+    // Subtle crisp pure-black drop shadow
+    CGContextSaveGState(ctx);
+    CGColorRef shadowCol = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.55);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, -3.0), 8.0, shadowCol);
+    CGColorRelease(shadowCol);
+    CGContextAddPath(ctx, pillPath);
+    CGContextSetRGBFillColor(ctx, 0.04, 0.04, 0.04, 0.96);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // Clip interior for monochrome aura + waveform
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, pillPath);
+    CGContextClip(ctx);
+
+    // Subtle pure-white vertical matte sheen inside pill
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat sheenColors[8] = {
+        1.0, 1.0, 1.0, 0.075,
+        1.0, 1.0, 1.0, 0.00,
+    };
+    CGFloat sheenLocs[2] = {0.0, 1.0};
+    CGGradientRef sheen  = CGGradientCreateWithColorComponents(cs, sheenColors, sheenLocs, 2);
+    CGContextDrawLinearGradient(ctx, sheen, CGPointMake(cx, CGRectGetMaxY(pill)),
+                                CGPointMake(cx, CGRectGetMidY(pill)), 0);
+    CGGradientRelease(sheen);
+
+    // Voice-reactive pure-white radial inner glow
+    CGFloat glowAlpha     = 0.06 + 0.16 * _aura;
+    CGFloat glowColors[8] = {
+        1.0, 1.0, 1.0, glowAlpha,
+        1.0, 1.0, 1.0, 0.0,
+    };
+    CGGradientRef glow = CGGradientCreateWithColorComponents(cs, glowColors, sheenLocs, 2);
+    CGContextDrawRadialGradient(ctx, glow, CGPointMake(cx, cy), 0.0, CGPointMake(cx, cy),
+                                26.0 + 24.0 * _aura, 0);
+    CGGradientRelease(glow);
+    CGColorSpaceRelease(cs);
+
+    if (_mode == HudMode::Copied) {
+        // Animated crisp white checkmark + "copied" monochrome badge
+        CGFloat p1 = std::min(1.0f, _checkProg * 2.2f);
+        CGFloat p2 = std::clamp((_checkProg - 0.42f) * 2.0f, 0.0f, 1.0f);
+        CGPoint a  = CGPointMake(cx - 28.0, cy - 0.5);
+        CGPoint m  = CGPointMake(cx - 24.5, cy - 4.0);
+        CGPoint e  = CGPointMake(cx - 18.0, cy + 3.5);
+
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
+        CGContextSetLineWidth(ctx, 1.9);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, a.x, a.y);
+        CGContextAddLineToPoint(ctx, a.x + (m.x - a.x) * p1, a.y + (m.y - a.y) * p1);
+        if (p2 > 0.0f) {
+            CGContextAddLineToPoint(ctx, m.x + (e.x - m.x) * p2, m.y + (e.y - m.y) * p2);
+        }
+        CGContextStrokePath(ctx);
+
+        NSDictionary * attrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName : [NSColor colorWithWhite:1.0 alpha:0.92 * _checkProg],
+        };
+        [@"copied" drawAtPoint:NSMakePoint(cx - 11.0, cy - 7.0) withAttributes:attrs];
+    } else {
+        // 9 pure-white spring-physics waveform bars with peak luminance bloom
+        constexpr int     kBars = 9;
+        constexpr CGFloat kBarW = 2.6;
+        constexpr CGFloat kGap  = 4.6;
+        CGFloat totalW          = kBars * kBarW + (kBars - 1) * kGap;
+        CGFloat startX          = cx - totalW * 0.5;
+        CGFloat maxH            = kPillH - 11.0;
+
+        for (int i = 0; i < kBars; ++i) {
+            float v     = std::clamp(_barPos[i], 0.08f, 1.0f);
+            CGFloat h   = std::max<CGFloat>(3.0, maxH * static_cast<CGFloat>(v));
+            CGFloat x   = startX + i * (kBarW + kGap);
+            CGFloat y   = cy - h * 0.5;
+            CGRect rect = CGRectMake(x, y, kBarW, h);
+            CGPathRef p = CGPathCreateWithRoundedRect(rect, kBarW * 0.5, kBarW * 0.5, nullptr);
+
+            if (v > 0.45f) {
+                CGContextSaveGState(ctx);
+                CGColorRef bloomCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.42 * v);
+                CGContextSetShadowWithColor(ctx, CGSizeZero, 4.5 * v, bloomCol);
+                CGColorRelease(bloomCol);
+                CGContextAddPath(ctx, p);
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.62 + 0.38 * v);
+                CGContextFillPath(ctx);
+                CGContextRestoreGState(ctx);
+            } else {
+                CGContextAddPath(ctx, p);
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.56 + 0.44 * v);
+                CGContextFillPath(ctx);
+            }
+            CGPathRelease(p);
+        }
+
+        // Subtle monochrome lock indicator dot on left when double-tap locked
+        if (_locked) {
+            CGFloat pulse = 0.60 + 0.40 * std::sin(_phase * 1.4f);
+            CGRect dot    = CGRectMake(pill.origin.x + 11.0, cy - 2.0, 4.0, 4.0);
+            CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, pulse);
+            CGContextFillEllipseInRect(ctx, dot);
+        }
+    }
+    CGContextRestoreGState(ctx);
+
+    // Crisp monochrome hairline rim (flares white on enter/copy, pulses when locked)
+    CGFloat rimAlpha = _locked ? (0.36 + 0.18 * std::sin(_phase * 1.2f))
+                               : (0.16 + 0.34 * _rimFlash + 0.14 * _aura);
+    CGContextAddPath(ctx, pillPath);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, std::min<CGFloat>(0.85, rimAlpha));
+    CGContextSetLineWidth(ctx, _locked ? 1.2 : 0.9);
+    CGContextStrokePath(ctx);
+    CGPathRelease(pillPath);
+
+    CGContextRestoreGState(ctx);
 }
 
 @end
@@ -1237,8 +1473,9 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
     NSPanel *          _hudPanel;
     VoxHudView *       _hudView;
     NSTimer *          _hudTimer;
-    BOOL               _hudProcessing;
+    HudMode            _hudMode;
     BOOL               _hudLocked;
+    uint64_t           _copiedToken;
 
     CFMachPortRef      _eventTap;
     CFRunLoopSourceRef _tapSource;
@@ -1261,6 +1498,7 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
 - (void)endSessionCommit:(BOOL)commit reason:(const char *)reason;
 - (void)pasteLast;
 - (void)showHudProcessing:(BOOL)processing locked:(BOOL)locked;
+- (void)showHudCopied;
 - (void)hideHud;
 @end
 
@@ -1396,10 +1634,10 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
             if (!s) {
                 return;
             }
-            if (!s->_recording) {
-                [s hideHud];
-            }
             if (nsText.length == 0) {
+                if (!s->_recording) {
+                    [s hideHud];
+                }
                 vlog("[#%llu] empty transcript (audio=%.2fs infer=%dms)",
                      static_cast<unsigned long long>(sid), audio_ms / 1000.0, infer_ms);
                 return;
@@ -1413,6 +1651,14 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - p0).count());
             int total_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - released_at).count());
+
+            if (!s->_recording) {
+                if (target == InputTarget::NotEditable) {
+                    [s showHudCopied];
+                } else {
+                    [s hideHud];
+                }
+            }
 
             std::string raw_str  = [nsRaw UTF8String];
             std::string text_str = [nsText UTF8String];
@@ -1447,6 +1693,24 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     });
 
     [self ensurePermissionsAndTap];
+
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserver:self
+           selector:@selector(handleSystemWake:)
+               name:NSWorkspaceDidWakeNotification
+             object:nil];
+}
+
+- (void)handleSystemWake:(NSNotification *)note {
+    (void) note;
+    vlog("system_wake: resetting fn state and re-enabling event tap");
+    _fnDown = false;
+    if (_recording) {
+        [self endSessionCommit:NO reason:"system_wake"];
+    }
+    if (_eventTap) {
+        CGEventTapEnable(_eventTap, true);
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
@@ -1495,7 +1759,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 }
 
 - (void)setupHudPanel {
-    NSRect frame = NSMakeRect(0, 0, 88, 28);
+    NSRect frame = NSMakeRect(0, 0, 140, 52);
     _hudPanel    = [[NSPanel alloc] initWithContentRect:frame
                                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                              backing:NSBackingStoreBuffered
@@ -1503,73 +1767,107 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     _hudPanel.level              = kCGStatusWindowLevel + 1;
     _hudPanel.opaque             = NO;
     _hudPanel.backgroundColor    = [NSColor clearColor];
-    _hudPanel.hasShadow          = YES;
+    _hudPanel.hasShadow          = NO;  // custom monochrome shadow rendered inside VoxHudView
     _hudPanel.ignoresMouseEvents = YES;
-    _hudPanel.alphaValue         = 0.0;
+    _hudPanel.alphaValue         = 1.0;
     _hudPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary;
 
     _hudView              = [[VoxHudView alloc] initWithFrame:frame];
     _hudPanel.contentView = _hudView;
+    _hudMode              = HudMode::Hidden;
+}
+
+- (void)positionHudOnActiveScreen {
+    NSPoint mouse  = [NSEvent mouseLocation];
+    NSScreen * scr = nil;
+    for (NSScreen * s in [NSScreen screens]) {
+        if (NSPointInRect(mouse, s.frame)) {
+            scr = s;
+            break;
+        }
+    }
+    if (!scr) {
+        scr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+    }
+    if (scr) {
+        NSRect vf = scr.visibleFrame;
+        CGFloat x = vf.origin.x + (vf.size.width - 140.0) * 0.5;
+        CGFloat y = vf.origin.y + 14.0;
+        [_hudPanel setFrameOrigin:NSMakePoint(x, y)];
+    }
+}
+
+- (void)ensureHudTimerRunning {
+    if (_hudTimer) {
+        return;
+    }
+    __weak VoxController * weakSelf = self;
+    _hudTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                repeats:YES
+                                                  block:^(NSTimer * t) {
+        VoxController * s = weakSelf;
+        if (!s) {
+            [t invalidate];
+            return;
+        }
+        float bands[AudioRecorder::kBands];
+        for (int k = 0; k < AudioRecorder::kBands; ++k) {
+            bands[k] = s->_recorder.live_bands[k].load(std::memory_order_relaxed);
+        }
+        float lvl  = s->_recorder.live_level.load(std::memory_order_relaxed);
+        BOOL alive = [s->_hudView tickWithBands:bands level:lvl mode:s->_hudMode locked:s->_hudLocked];
+        if (!alive) {
+            [t invalidate];
+            s->_hudTimer = nil;
+            s->_hudMode  = HudMode::Hidden;
+            [s->_hudPanel orderOut:nil];
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_hudTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)showHudProcessing:(BOOL)processing locked:(BOOL)locked {
-    _hudProcessing = processing;
-    _hudLocked     = locked;
+    _hudLocked = locked;
+    ++_copiedToken;
+    [self positionHudOnActiveScreen];
 
-    NSScreen * scr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
-    if (scr) {
-        NSRect vf = scr.visibleFrame;
-        CGFloat x = vf.origin.x + (vf.size.width - 88.0) * 0.5;
-        CGFloat y = vf.origin.y + 22.0;
-        [_hudPanel setFrameOrigin:NSMakePoint(x, y)];
-    }
-
-    if (!_hudPanel.isVisible) {
-        _hudPanel.alphaValue = 0.0;
-        [_hudPanel orderFrontRegardless];
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * ctx) {
-            ctx.duration       = 0.11;
-            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-            _hudPanel.animator.alphaValue = 1.0;
-        }];
+    if (!processing) {
+        _hudMode = HudMode::Recording;
+        [_hudView beginEnterLocked:locked];
     } else {
-        _hudPanel.alphaValue = 1.0;
+        _hudMode = HudMode::Processing;
     }
 
-    if (!_hudTimer) {
-        __weak VoxController * weakSelf = self;
-        _hudTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
-                                                    repeats:YES
-                                                      block:^(NSTimer * t) {
-            VoxController * s = weakSelf;
-            if (!s) {
-                [t invalidate];
-                return;
-            }
-            float lvl = s->_recorder.live_level.load(std::memory_order_relaxed);
-            [s->_hudView tickWithLevel:lvl processing:s->_hudProcessing locked:s->_hudLocked];
-        }];
-        [[NSRunLoop mainRunLoop] addTimer:_hudTimer forMode:NSRunLoopCommonModes];
-    }
+    [_hudPanel orderFrontRegardless];
+    [self ensureHudTimerRunning];
+}
+
+- (void)showHudCopied {
+    _hudLocked   = NO;
+    _hudMode     = HudMode::Copied;
+    uint64_t tok = ++_copiedToken;
+    [self positionHudOnActiveScreen];
+    [_hudView beginCopied];
+    [_hudPanel orderFrontRegardless];
+    [self ensureHudTimerRunning];
+    [self setIconActive:NO ready:(_engine.session != nullptr)];
+
+    __weak VoxController * weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 520 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        VoxController * s = weakSelf;
+        if (s && s->_copiedToken == tok && !s->_recording) {
+            [s hideHud];
+        }
+    });
 }
 
 - (void)hideHud {
-    if (_hudTimer) {
-        [_hudTimer invalidate];
-        _hudTimer = nil;
-    }
-    if (_hudPanel.isVisible) {
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * ctx) {
-            ctx.duration       = 0.09;
-            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
-            _hudPanel.animator.alphaValue = 0.0;
-        } completionHandler:^{
-            if (!self->_recording && !self->_hudTimer) {
-                [self->_hudPanel orderOut:nil];
-            }
-        }];
+    if (_hudMode != HudMode::Hidden) {
+        _hudMode = HudMode::Closing;
+        [_hudView beginClose];
+        [self ensureHudTimerRunning];
     }
     [self setIconActive:NO ready:(_engine.session != nullptr)];
 }
