@@ -1452,8 +1452,8 @@ enum class HudMode {
     float      _textPulse;
     float      _scrollY;
     float      _scrollVel;
-    CGFloat    _measuredTextW;
     CGFloat    _measuredTextH;
+    CGFloat    _peakTextH;
     NSString * _liveText;
     NSFont *   _liveFont;
     NSFont *   _copiedFont;
@@ -1470,18 +1470,17 @@ enum class HudMode {
 
 @implementation VoxHudView
 
-static constexpr CGFloat kPanelW       = 640.0;
+static constexpr CGFloat kPanelW       = 600.0;
 static constexpr CGFloat kPanelH       = 280.0;
 static constexpr CGFloat kPillBottomY  = 18.0;
 static constexpr CGFloat kCompactPillW = 116.0;
 static constexpr CGFloat kCompactPillH = 34.0;
-static constexpr CGFloat kMinLivePillW = 260.0;
-static constexpr CGFloat kMaxLivePillW = 580.0;
+static constexpr CGFloat kLivePillW    = 540.0;  // fixed width: zero horizontal shift or re-wrap jitter
 static constexpr CGFloat kTextPadX     = 22.0;
 static constexpr CGFloat kTextPadTop   = 16.0;
 static constexpr CGFloat kTextPadBot   = 12.0;
 static constexpr CGFloat kFooterWaveH  = 34.0;
-static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines before smooth vertical scroll
+static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smooth vertical scroll
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -1502,8 +1501,8 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
         _textPulse      = 0.0f;
         _scrollY        = 0.0f;
         _scrollVel      = 0.0f;
-        _measuredTextW  = 0.0;
         _measuredTextH  = 0.0;
+        _peakTextH      = 0.0;
         _liveText       = @"";
         _liveFont       = [NSFont systemFontOfSize:15.0 weight:NSFontWeightMedium];
         _copiedFont     = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
@@ -1537,21 +1536,21 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
 - (void)beginEnterLocked:(BOOL)locked {
     _locked        = locked;
     _liveText      = @"";
-    _measuredTextW = 0.0;
     _measuredTextH = 0.0;
+    _peakTextH     = 0.0;
     _textAlpha     = 0.0f;
     _textPulse     = 0.0f;
     _scrollY       = 0.0f;
     _scrollVel     = 0.0f;
-    if (_mode == HudMode::Hidden || _mode == HudMode::Closing) {
-        _scale    = 0.72f;
-        _scaleVel = 4.6f;  // punchy spring pop
+    _pillW         = static_cast<float>(kCompactPillW);
+    _pillWVel      = 0.0f;
+    _pillH         = static_cast<float>(kCompactPillH);
+    _pillHVel      = 0.0f;
+    if (_mode == HudMode::Hidden || _mode == HudMode::Closing || _mode == HudMode::Copied) {
+        _scale    = 0.76f;
+        _scaleVel = 4.0f;  // punchy spring pop
         _opacity  = 0.0f;
         _rimFlash = 1.0f;
-        _pillW    = static_cast<float>(kCompactPillW);
-        _pillWVel = 0.0f;
-        _pillH    = static_cast<float>(kCompactPillH);
-        _pillHVel = 0.0f;
         for (int i = 0; i < 9; ++i) {
             _barPos[i] = 0.12f;
             _barVel[i] = 1.8f + 0.5f * std::sin(static_cast<float>(i) * 0.9f);
@@ -1566,8 +1565,8 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
 - (void)beginCopied {
     _mode          = HudMode::Copied;
     _liveText      = @"";
-    _measuredTextW = 0.0;
     _measuredTextH = 0.0;
+    _peakTextH     = 0.0;
     _textAlpha     = 0.0f;
     _scrollY       = 0.0f;
     _scrollVel     = 0.0f;
@@ -1595,16 +1594,17 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
         };
         NSAttributedString * attrStr = [[NSAttributedString alloc] initWithString:_liveText attributes:attrs];
         CTFramesetterRef fs          = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef) attrStr);
-        CGFloat maxTextW             = kMaxLivePillW - kTextPadX * 2.0;
+        CGFloat fixedTextW           = kLivePillW - kTextPadX * 2.0;
         CGSize fit                   = CTFramesetterSuggestFrameSizeWithConstraints(
-            fs, CFRangeMake(0, 0), nullptr, CGSizeMake(maxTextW, 4000.0), nullptr);
+            fs, CFRangeMake(0, 0), nullptr, CGSizeMake(fixedTextW, 4000.0), nullptr);
         CFRelease(fs);
-        _measuredTextW = std::ceil(fit.width);
-        _measuredTextH = std::max<CGFloat>(22.0, std::ceil(fit.height));
-        _textPulse     = 1.0f;
+        _measuredTextH = std::max<CGFloat>(22.0, std::ceil(fit.height) + 4.0);
+        // Monotonic height within a session so minor word edits never bounce the card height down and back up
+        _peakTextH = std::max(_peakTextH, _measuredTextH);
+        _textPulse = 1.0f;
     } else {
-        _measuredTextW = 0.0;
         _measuredTextH = 0.0;
+        _peakTextH     = 0.0;
     }
 }
 
@@ -1616,44 +1616,44 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
 
     const bool hasLiveText = (_liveText.length > 0) && (mode != HudMode::Copied);
 
-    // Critically-damped 120 Hz spring for vertical multi-line card width & height
-    float targetW = static_cast<float>(kCompactPillW);
-    float targetH = static_cast<float>(kCompactPillH);
+    // Critically-damped 120 Hz spring (zeta = 1.0, zero overshoot jitter)
+    float targetW    = static_cast<float>(kCompactPillW);
+    float targetH    = static_cast<float>(kCompactPillH);
     CGFloat visTextH = 0.0;
     if (hasLiveText) {
-        CGFloat wantW = _measuredTextW + kTextPadX * 2.0;
-        targetW       = static_cast<float>(std::clamp(wantW, kMinLivePillW, kMaxLivePillW));
-        visTextH      = std::min<CGFloat>(_measuredTextH, kMaxTextVpH);
-        targetH       = static_cast<float>(kFooterWaveH + kTextPadBot + visTextH + kTextPadTop);
+        targetW  = static_cast<float>(kLivePillW);
+        visTextH = std::min<CGFloat>(_peakTextH, kMaxTextVpH);
+        targetH  = static_cast<float>(kFooterWaveH + kTextPadBot + visTextH + kTextPadTop);
     }
     {
-        float accW = (targetW - _pillW) * 320.0f - _pillWVel * 32.0f;
+        // Critically damped: c = 2 * sqrt(k) -> zero wobble or overshoot
+        float accW = (targetW - _pillW) * 324.0f - _pillWVel * 36.0f;
         _pillWVel += accW * dt;
         _pillW     = std::clamp(_pillW + _pillWVel * dt, static_cast<float>(kCompactPillW),
-                                static_cast<float>(kMaxLivePillW) + 6.0f);
+                                static_cast<float>(kLivePillW));
 
-        float accH = (targetH - _pillH) * 320.0f - _pillHVel * 32.0f;
+        float accH = (targetH - _pillH) * 324.0f - _pillHVel * 36.0f;
         _pillHVel += accH * dt;
-        _pillH     = std::clamp(_pillH + _pillHVel * dt, static_cast<float>(kCompactPillH) - 2.0f,
-                                static_cast<float>(kFooterWaveH + kTextPadBot + kMaxTextVpH + kTextPadTop + 6.0));
+        _pillH     = std::clamp(_pillH + _pillHVel * dt, static_cast<float>(kCompactPillH),
+                                static_cast<float>(kFooterWaveH + kTextPadBot + kMaxTextVpH + kTextPadTop));
     }
 
-    // Smooth 120 Hz spring vertical scroll when wrapped text exceeds 4 visible lines
+    // Critically-damped 120 Hz vertical scroll past 6 visible lines
     float targetScrl = hasLiveText ? static_cast<float>(std::max<CGFloat>(0.0, _measuredTextH - kMaxTextVpH)) : 0.0f;
     {
-        float accS = (targetScrl - _scrollY) * 240.0f - _scrollVel * 28.0f;
+        float accS = (targetScrl - _scrollY) * 256.0f - _scrollVel * 32.0f;
         _scrollVel += accS * dt;
         _scrollY    = std::max(0.0f, _scrollY + _scrollVel * dt);
     }
 
-    // Spring-damper for capsule scale (subtler when expanded so text stays rock-steady)
-    float scaleBoost  = hasLiveText ? (0.008f * level) : (0.035f * level);
-    float targetScale = (mode == HudMode::Closing) ? 0.86f : (1.0f + scaleBoost);
+    // Voice scale pulse ONLY in compact pill mode — keep expanded text card 1:1 razor-sharp with zero scale shimmer
+    float scaleBoost  = hasLiveText ? 0.0f : (0.030f * level);
+    float targetScale = (mode == HudMode::Closing) ? 0.90f : (1.0f + scaleBoost);
     float stiffness   = (mode == HudMode::Closing) ? 280.0f : 360.0f;
-    float damping     = (mode == HudMode::Closing) ? 25.0f : 22.0f;
+    float damping     = (mode == HudMode::Closing) ? 30.0f : 34.0f;
     float acc         = (targetScale - _scale) * stiffness - _scaleVel * damping;
     _scaleVel        += acc * dt;
-    _scale            = std::clamp(_scale + _scaleVel * dt, 0.55f, 1.15f);
+    _scale            = std::clamp(_scale + _scaleVel * dt, 0.55f, 1.12f);
 
     // Frame-rate independent exponential smoothing (identical feel at 60 Hz & 120 Hz)
     auto exp_lerp = [dt](float cur, float target, float rate) {
@@ -1839,11 +1839,14 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
         CGContextFillRect(ctx, CGRectMake(pill.origin.x + 14.0, divY, pillW - 28.0, 1.0));
 
         // Multi-line wrapped transcript viewport above the waveform
-        CGFloat textX = pill.origin.x + kTextPadX;
-        CGFloat textW = std::max<CGFloat>(40.0, pillW - kTextPadX * 2.0);
-        CGFloat vpY   = divY + kTextPadBot;
-        CGFloat vpH   = std::max<CGFloat>(1.0, CGRectGetMaxY(pill) - kTextPadTop - vpY);
-        CGRect textVp = CGRectMake(textX, vpY, textW, vpH);
+        // Always lay out at fixed kLivePillW measure so text never re-wraps while the card opens
+        CGFloat fixedTextW = kLivePillW - kTextPadX * 2.0;
+        CGFloat fixedTextX = cx - fixedTextW * 0.5;
+        CGFloat vpX        = pill.origin.x + kTextPadX;
+        CGFloat vpW        = std::max<CGFloat>(1.0, pillW - kTextPadX * 2.0);
+        CGFloat vpY        = divY + kTextPadBot;
+        CGFloat vpH        = std::max<CGFloat>(1.0, CGRectGetMaxY(pill) - kTextPadTop - vpY);
+        CGRect textVp      = CGRectMake(vpX, vpY, vpW, vpH);
 
         if (textVis > 0.02 && vpH > 10.0) {
             CGContextSaveGState(ctx);
@@ -1860,7 +1863,7 @@ static constexpr CGFloat kMaxTextVpH   = 148.0;  // ~6 generous readable lines b
             CTFramesetterRef fs = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef) attrStr);
             CGFloat frameH      = std::max<CGFloat>(vpH, _measuredTextH + 8.0);
             CGFloat frameTop    = vpY + vpH + static_cast<CGFloat>(_scrollY);
-            CGRect frameRect    = CGRectMake(textX, frameTop - frameH, textW, frameH);
+            CGRect frameRect    = CGRectMake(fixedTextX, frameTop - frameH, fixedTextW, frameH);
             CGPathRef textPath  = CGPathCreateWithRect(frameRect, nullptr);
             CTFrameRef ctFrame  = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), textPath, nullptr);
 
