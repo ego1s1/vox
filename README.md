@@ -2,7 +2,7 @@
 
 # vox
 
-**Sub-25 ms local dictation for macOS.** Hold `Fn`, speak, and release — `vox` runs [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) directly in-process on the Apple Neural Engine and pastes before your finger leaves the key.
+**Fast, offline dictation for macOS.** Hold `Fn`, talk, and let go. Your words appear right where you were typing in a fraction of a second, with no internet connection, no account, and no cloud fees.
 
 ![vox overview](assets/hero.png)
 
@@ -10,75 +10,77 @@
 
 ## What it does
 
-Local dictation apps usually burn 100–250 ms on Metal GPU startup, local HTTP bridges, Electron/GPU UI shells, and synchronous audio teardown. `vox` strips everything down to a single Objective-C++ file (`vox.mm`) linked directly against Apple system frameworks and `libtranscribe`.
+Most Mac dictation apps either send your voice to a server or pause noticeably after you stop talking. `vox` runs completely on your Mac and pastes your words almost the moment you release the key.
 
-- **Direct Apple Neural Engine inference.** Runs quantized Parakeet (`Q8_0`) with CoreML ANE encoder buckets (`T60` for clips up to 4.4 s, `T144` up to 11.1 s, seamless Metal fallback beyond 11.1 s) in-process with zero HTTP, JSON, or base64 hops.
-- **Zero idle overhead.** Sleeps at `0.0%` CPU on a native `CGEventTap` until you press `Fn`. Wakes ANE on press and keeps it warm only while you are actively speaking so Apple's ~3–6 s `aned` idle sleep never hits key-release latency.
-- **Focused-input aware paste.** Inspects the active macOS Accessibility element (capped at a 15 ms timeout): pastes and restores your clipboard in native text fields, pastes while preserving clipboard in web/Electron/terminal views, and copies cleanly with a monochrome `✓ copied` confirmation (no error beep) when no text input is focused.
-- **Pure monochrome HUD.** A 60 fps spring-physics black-and-white capsule with a 9-band audio-reactive waveform, pulsing hands-free lock indicator, and zero UI chrome when idle.
-- **Built-in text cleanup & private history.** Custom vocabulary phrase-boosting, phrase replacements, lowercase, minimal punctuation, filler cleanup (`uh`/`um`), and owner-only (`0600`) NDJSON history appended asynchronously after paste.
-
-## Benchmarks
-
-Measured on Apple Silicon macOS (M4 Pro) across **433 real live dictations** with custom vocabulary phrase-boosting enabled, comparing stock [Hex](https://github.com/anomalyco/hex) (in-process Metal), Hex routed to a tuned local `parakeet-ane-server` (`opencode_remote`, `n_threads=1`, pinned mic), and `vox` running in-process on ANE:
-
-![vox benchmarks](assets/benchmarks.png)
-
-### Live dictations (key-release to paste)
-
-| Workload | Stock Hex (Metal) `n=319` | Hex + Patched ANE `n=30` | **`vox` (In-Process ANE)** `n=35` | vs Stock Hex |
-| --- | ---: | ---: | ---: | ---: |
-| **All clips — Inference median (p90)** | 114 ms (227 ms) | 54 ms (120 ms) | **22 ms (29 ms)** | **5.2x faster** |
-| **All clips — Total release → paste (p90)** | 141 ms (322 ms) | 72 ms (138 ms) | **37 ms (73 ms)** | **3.8x faster** |
-| **Short clips (`≤ 4.4 s`, `T60`) — Infer / Total** | 96 ms / 118 ms | 33 ms / 53 ms | **22 ms / 36 ms** | **4.4x / 3.3x faster** |
-| **Medium clips (`4.4–11.1 s`, `T144`) — Infer / Total** | 143 ms / 165 ms | 77 ms / 94 ms | **30–52 ms / 56–73 ms** | **~3.5x faster** |
-| **Fastest recorded live clip — Infer / Total** | 37 ms / 58 ms | 19 ms / 32 ms | **12 ms / 23 ms** | **3.1x faster** |
-
-### Offline benchmarks & footprint
-
-| Metric | Stock Hex | Hex + Patched ANE | **`vox`** |
-| --- | --- | --- | --- |
-| **3.6 s clip (`turn-complete-en.wav`, `T60`)** | ~96 ms *(live med)* | 28 ms *(HTTP + vocab)* | **8 ms** (`1.0 ms` decoder) |
-| **11.0 s clip (`jfk.wav`, `T144`)** | ~143 ms *(live med)* | 39 ms *(HTTP + vocab)* | **21 ms** (`4.1 ms` decoder) |
-| **35 s clip (`dots.wav`, Metal fallback)** | — | — | **71 ms** |
-| **Mic-start overhead (AirPods fallback)** | ~90 ms | 0 ms *(pinned mic)* | **0 ms** *(pinned mic)* |
-| **Resident memory (RSS)** | ~450+ MB | 378 MB *(2 processes)* | **227 MB** *(single process)* |
-| **Codebase size** | 2,055 files | Hex + C++ daemon | **1 file (`2,202` LOC)** |
-
-## Why it is fast
-
-- **Active-speech ANE keepalive:** On `Fn` press, `vox` fires a 7 ms `T60` prewarm and refreshes ANE every ~1.8 s only while you are holding the key (switching to `T144` past 3.8 s). ANE is always awake when you release, and sleeps completely when idle.
-- **Non-blocking audio teardown:** `AudioQueueStop` flushes the last samples immediately (~4 ms) while `AudioQueueDispose` runs asynchronously off the critical path (serialized against rapid back-to-back presses).
-- **Single-process, User-Interactive QoS:** Audio capture, `CGEventTap` state transitions, and the inference worker run at `QOS_CLASS_USER_INTERACTIVE` with zero IPC, HTTP, or WAV encoding overhead.
-- **Resilient macOS plumbing:** Handles arrow/nav key `SecondaryFn` masking, wake-from-sleep event tap recovery (`NSWorkspaceDidWakeNotification`), 5-minute locked-recording cap, multi-monitor HUD placement, and 15 ms AX timeout guards.
+- **Pastes right away.** On an Apple Silicon Mac, typical speech turns into text in 22 milliseconds and pastes in 37 milliseconds total (faster than a human blink).
+- **Private and offline.** Audio never leaves your Mac. Your dictation history is saved locally in a private file that only your user account can read.
+- **Stays out of your way.** There is no settings window or dashboard. `vox` lives in your menu bar using 0% CPU while idle and shows a small black-and-white waveform pill only while you talk.
+- **Smart clipboard handling.** Inside a text box, `vox` pastes the text and restores whatever was on your clipboard before. Outside a text box, it copies the transcript to your clipboard and flashes a quick checkmark instead of playing an error beep.
+- **Automatic cleanup.** Toggle lowercase output, light punctuation, filler removal (`uh`, `um`), custom words for names and acronyms, and text replacements straight from the menu bar.
 
 ## Controls
 
 | Shortcut | Action |
 | --- | --- |
-| Hold `Fn` | Dictate; release to transcribe and paste |
+| Hold `Fn` | Dictate, then release to transcribe and paste |
 | Double-tap `Fn` | Lock hands-free recording; tap `Fn` again to finish |
-| `Esc` | Cancel active recording |
-| `Option + Shift + V` | Paste last dictation |
-| Menu bar icon | Recent 5 dictations (click to copy), transform toggles, last latency, reload config |
+| `Esc` | Cancel the current recording |
+| `Option + Shift + V` | Paste the last dictation again |
+| Menu bar icon | Copy any of the last 5 dictations, toggle cleanup options, check last speed, or reload config |
+
+## Benchmarks
+
+Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabulary enabled. The numbers compare three setups on the same machine: stock [Hex](https://github.com/anomalyco/hex) using GPU transcription, Hex pointed at a tuned local Apple Neural Engine server, and `vox` running everything in one app.
+
+![vox benchmarks](assets/benchmarks.png)
+
+### Live dictations (key release to paste)
+
+| Workload | Stock Hex (Metal) `n=319` | Hex + Patched ANE `n=30` | `vox` `n=35` | vs Stock Hex |
+| --- | ---: | ---: | ---: | ---: |
+| All clips, speech-to-text median (p90) | 114 ms (227 ms) | 54 ms (120 ms) | **22 ms (29 ms)** | **5.2x faster** |
+| All clips, total release to paste (p90) | 141 ms (322 ms) | 72 ms (138 ms) | **37 ms (73 ms)** | **3.8x faster** |
+| Short clips (up to 4.4 s), infer / total | 96 ms / 118 ms | 33 ms / 53 ms | **22 ms / 36 ms** | **4.4x / 3.3x faster** |
+| Medium clips (4.4 to 11.1 s), infer / total | 143 ms / 165 ms | 77 ms / 94 ms | **30 to 52 ms / 56 to 73 ms** | **~3.5x faster** |
+| Fastest recorded live clip, infer / total | 37 ms / 58 ms | 19 ms / 32 ms | **12 ms / 23 ms** | **3.1x faster** |
+
+### Offline benchmarks and footprint
+
+| Metric | Stock Hex | Hex + Patched ANE | `vox` |
+| --- | --- | --- | --- |
+| 3.6 s audio clip (`turn-complete-en.wav`) | ~96 ms (live median) | 28 ms (over local HTTP) | **8 ms** (1.0 ms decoder) |
+| 11.0 s audio clip (`jfk.wav`) | ~143 ms (live median) | 39 ms (over local HTTP) | **21 ms** (4.1 ms decoder) |
+| 35 s audio clip (`dots.wav`, GPU fallback) | N/A | N/A | **71 ms** |
+| Mic start delay (AirPods default fallback) | ~90 ms | 0 ms (pinned built-in mic) | **0 ms** (pinned built-in mic) |
+| Memory usage (RSS, resident RAM) | ~450+ MB | 378 MB (2 processes) | **227 MB** (1 process) |
+| Source size | 2,055 files | Hex + C++ server | **1 file (2,202 lines)** |
+
+## How it works under the hood
+
+`vox` is a single Objective-C++ file (`vox.mm`) that links Apple system frameworks and [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) directly, with no local web server, no Electron shell, and no third-party runtime dependencies. It runs quantized [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (`parakeet-unified-en-0.6b-Q8_0.gguf`) on the Apple Neural Engine (the dedicated AI chip on Apple Silicon Macs) via CoreML, falling back to Metal (Apple's GPU framework) for clips longer than 11.1 seconds.
+
+- **Active keepalive for the Neural Engine.** macOS puts the Neural Engine to sleep after 3 to 6 seconds of inactivity. Pressing `Fn` runs a 7 ms warmup on the short `T60` bucket (clips up to 4.4 s) and refreshes it every 1.8 seconds only while you keep speaking, switching to the `T144` bucket (up to 11.1 s) past 3.8 seconds. By the time you let go, the chip is already warm, and idle periods let it sleep normally.
+- **Background audio cleanup.** On key release, `AudioQueueStop` flushes the final audio samples in about 4 ms and hands them straight to the recognizer. `AudioQueueDispose` runs afterward on a background queue, serialized against the next key press so rapid back-to-back dictations do not collide.
+- **Single process at high priority.** Audio capture, `CGEventTap` (macOS keyboard event hook), and inference all run inside one process at `QOS_CLASS_USER_INTERACTIVE` (macOS highest user-facing priority). Removing local HTTP, JSON parsing, and base64 encoding saved roughly 30 ms per dictation.
+- **macOS edge cases handled.** Filters out arrow and function keys that set the `SecondaryFn` flag, resets the keyboard hook on wake from sleep (`NSWorkspaceDidWakeNotification`), caps accidental locked recordings at 5 minutes, places the floating pill on whichever display holds your cursor, and puts a 15 ms timeout on macOS Accessibility lookups so a hung app cannot stall pasting.
 
 ## CLI flags
 
 | Flag | Meaning |
 | --- | --- |
 | `vox --history [N]` | Print the last `N` dictations from `~/.local/share/vox/history.ndjson` |
-| `vox --bench <16k-wav>` | Run 3 warm in-process inference benchmarks with your active config |
+| `vox --bench <16k-wav>` | Run 3 warm inference benchmarks with your active config |
 
-## Configuration & data
+## Files and configuration
 
-- **Config:** `~/.config/vox/config.json` (see [`config.example.json`](config.example.json) for pinned microphone UID, vocabulary, replacements, sounds, and transform toggles)
-- **Models:** `~/.local/share/vox/models/` (`parakeet-unified-en-0.6b-Q8_0.gguf` and `parakeet-unified-en-0.6b.ane/{T60,T144}.mlmodelc`)
-- **History:** `~/.local/share/vox/history.ndjson` (mode `0600`)
-- **Logs:** `~/Library/Logs/vox.log` (line-buffered per-dictation latency breakdown)
+- Config: `~/.config/vox/config.json` (see [`config.example.json`](config.example.json) for pinned microphone UID, custom vocabulary, replacements, sounds, and cleanup toggles)
+- Models: `~/.local/share/vox/models/` (`parakeet-unified-en-0.6b-Q8_0.gguf` and `parakeet-unified-en-0.6b.ane/{T60,T144}.mlmodelc`)
+- History: `~/.local/share/vox/history.ndjson` (owner-only mode `0600`, appended after paste)
+- Logs: `~/Library/Logs/vox.log` (line-buffered per-dictation timing)
 
-## Build & install
+## Build and install
 
-Requires Apple Silicon macOS 14+, Xcode Command Line Tools (`clang++`, `swift`), and static libraries built from [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`libtranscribe.a`, `libggml.a`, `libggml-cpu.a`, `libggml-base.a`, `libggml-metal.a`) placed in `lib/`.
+Requires an Apple Silicon Mac on macOS 14 or newer, Xcode Command Line Tools (`clang++`, `swift`), and the static libraries built from [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`libtranscribe.a`, `libggml.a`, `libggml-cpu.a`, `libggml-base.a`, `libggml-metal.a`) placed in `lib/`.
 
 ```bash
 git clone https://github.com/vee1e/vox.git
@@ -86,6 +88,6 @@ cd vox
 make
 ```
 
-`make` generates the monochrome `AppIcon.icns`, builds and bundles `~/Applications/Vox.app`, and symlinks `~/.local/bin/vox`. Grant **Microphone** and **Accessibility** permissions once when prompted.
+`make` generates the monochrome `AppIcon.icns`, builds `~/Applications/Vox.app`, and symlinks `~/.local/bin/vox`. Grant Microphone and Accessibility permissions once on first launch.
 
-To auto-start at login, point a LaunchAgent (`~/Library/LaunchAgents/com.local.vox.plist`) at `~/Applications/Vox.app/Contents/MacOS/vox` with `RunAtLoad = true`, `KeepAlive = true`, and `ProcessType = Interactive`.
+For automatic startup at login, add a LaunchAgent plist at `~/Library/LaunchAgents/com.local.vox.plist` pointing to `~/Applications/Vox.app/Contents/MacOS/vox` with `RunAtLoad = true`, `KeepAlive = true`, and `ProcessType = Interactive`.
