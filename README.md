@@ -18,6 +18,16 @@ Most Mac dictation apps either send your voice to a server or pause noticeably a
 - **Smart clipboard handling.** Inside a text box, `vox` pastes the text and restores whatever was on your clipboard before. Outside a text box, it copies the transcript to your clipboard and flashes a quick checkmark instead of playing an error beep.
 - **Automatic cleanup.** Toggle lowercase output, light punctuation, filler removal (`uh`, `um`), custom words for names and acronyms, and text replacements straight from the menu bar.
 
+## Install
+
+Requires an Apple Silicon Mac (M1 through M4) on macOS 14 or newer.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vee1e/vox/main/scripts/install.sh | bash
+```
+
+The installer downloads `Vox.app` (`3.5 MB`) into `~/Applications/Vox.app`, pulls the offline speech models from Hugging Face into `~/.local/share/vox/models/` (`1.7 GB` total), creates `~/.config/vox/config.json` if missing, and starts `vox` at login. Approve Microphone when prompted and toggle **Vox** on when Accessibility opens.
+
 ## Controls
 
 | Shortcut | Action |
@@ -57,7 +67,7 @@ Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabular
 
 ## How it works under the hood
 
-`vox` is a single Objective-C++ file (`vox.mm`) that links Apple system frameworks and [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) directly, with no local web server, no Electron shell, and no third-party runtime dependencies. It runs quantized [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (`parakeet-unified-en-0.6b-Q8_0.gguf`) on the Apple Neural Engine (the dedicated AI chip on Apple Silicon Macs) via CoreML, falling back to Metal (Apple's GPU framework) for clips longer than 11.1 seconds.
+`vox` is a single Objective-C++ file (`vox.mm`) that links Apple system frameworks and [`transcribe.cpp`](https://github.com/vee1e/transcribe.cpp/tree/vox-ane) directly, with no local web server, no Electron shell, and no third-party runtime dependencies. It runs quantized [Parakeet](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) (`parakeet-unified-en-0.6b-Q8_0.gguf`) on the Apple Neural Engine (the dedicated AI chip on Apple Silicon Macs) via CoreML, falling back to Metal (Apple's GPU framework) for clips longer than 11.1 seconds.
 
 - **Active keepalive for the Neural Engine.** macOS puts the Neural Engine to sleep after 3 to 6 seconds of inactivity. Pressing `Fn` runs a 7 ms warmup on the short `T60` bucket (clips up to 4.4 s) and refreshes it every 1.8 seconds only while you keep speaking, switching to the `T144` bucket (up to 11.1 s) past 3.8 seconds. By the time you let go, the chip is already warm, and idle periods let it sleep normally.
 - **Background audio cleanup.** On key release, `AudioQueueStop` flushes the final audio samples in about 4 ms and hands them straight to the recognizer. `AudioQueueDispose` runs afterward on a background queue, serialized against the next key press so rapid back-to-back dictations do not collide.
@@ -70,6 +80,7 @@ Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabular
 | --- | --- |
 | `vox --history [N]` | Print the last `N` dictations from `~/.local/share/vox/history.ndjson` |
 | `vox --bench <16k-wav>` | Run 3 warm inference benchmarks with your active config |
+| `vox --bench-cold <16k-wav>` | Run 3 cold-idle inference benchmarks (3 s sleep + ANE wake) |
 
 ## Files and configuration
 
@@ -78,21 +89,9 @@ Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabular
 - History: `~/.local/share/vox/history.ndjson` (owner-only mode `0600`, appended after paste)
 - Logs: `~/Library/Logs/vox.log` (line-buffered per-dictation timing)
 
-## Install
+## Build from source
 
-Requires an Apple Silicon Mac on macOS 14 or newer.
-
-### Quick install (prebuilt app + models)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/vee1e/vox/main/scripts/install.sh | bash
-```
-
-This installs `~/Applications/Vox.app`, downloads the Parakeet model ([`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf), 698 MB) and pre-compiled Apple Neural Engine buckets ([`veele/parakeet-unified-en-0.6b-ane`](https://huggingface.co/veele/parakeet-unified-en-0.6b-ane), 1.0 GB) from Hugging Face into `~/.local/share/vox/models/`, writes a default `~/.config/vox/config.json`, and registers a login LaunchAgent. Grant Microphone and Accessibility permissions once when System Settings opens.
-
-### Build from source
-
-Requires Xcode Command Line Tools (`clang++`, `swift`) and `cmake`.
+Requires an Apple Silicon Mac on macOS 14 or newer, Xcode Command Line Tools (`clang++`, `swift`), and `cmake`.
 
 ```bash
 git clone https://github.com/vee1e/vox.git
@@ -101,5 +100,9 @@ make deps     # clones vee1e/transcribe.cpp (vox-ane) and builds lib/*.a
 make          # builds ~/Applications/Vox.app and ~/.local/bin/vox
 make models   # downloads the GGUF and ANE bundles from Hugging Face
 ```
+
+Hosted model files:
+- GGUF weights (`698 MB`): [`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf)
+- CoreML Apple Neural Engine buckets (`1.0 GB`): [`veele/parakeet-unified-en-0.6b-ane`](https://huggingface.co/veele/parakeet-unified-en-0.6b-ane)
 
 To rebuild the CoreML ANE buckets yourself from the GGUF instead of downloading them, run `scripts/build_parakeet_ane.py` from [`vee1e/transcribe.cpp`](https://github.com/vee1e/transcribe.cpp/tree/vox-ane).
