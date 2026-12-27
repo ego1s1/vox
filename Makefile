@@ -27,6 +27,7 @@ FRAMEWORKS := \
 	-framework CoreAudio \
 	-framework CoreGraphics \
 	-framework CoreML \
+	-framework CoreText \
 	-framework Foundation \
 	-framework Metal \
 	-framework MetalKit \
@@ -90,7 +91,18 @@ $(BIN): vox.mm Info.plist AppIcon.icns $(LIBS)
 	mv "$(BIN).tmp" "$(BIN)"
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	cp AppIcon.icns "$(APP)/Contents/Resources/AppIcon.icns"
-	codesign --force --sign - --identifier com.local.vox "$(APP)"
+	@KC="$(HOME)/Library/Keychains/vox-codesign.keychain-db"; \
+	if [ -f "$$KC" ]; then \
+		security unlock-keychain -p "vox" "$$KC" 2>/dev/null || true; \
+		HASH=$$(security find-identity -p codesigning "$$KC" 2>/dev/null | awk '/"Vox Local Signing"/{print $$2; exit}'); \
+		if [ -n "$$HASH" ]; then \
+			codesign --force --keychain "$$KC" --sign "$$HASH" --identifier com.local.vox "$(APP)"; \
+		else \
+			codesign --force --sign - --identifier com.local.vox "$(APP)"; \
+		fi; \
+	else \
+		codesign --force --sign - --identifier com.local.vox "$(APP)"; \
+	fi
 	ln -sf "$(BIN)" "$(CLI_LINK)"
 
 release: vox.mm Info.plist AppIcon.icns $(LIBS)

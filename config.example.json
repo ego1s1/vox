@@ -8,6 +8,8 @@
   "sounds": true,
   "sound_volume": 0.35,
   "double_tap_lock": true,
+  "live_transcript": true,
+  "show_menu_bar": false,
   "vocabulary": [
     "CLI",
     "LLM",
