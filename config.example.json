@@ -1,0 +1,17 @@
+{
+  "model": "~/.local/share/vox/models/parakeet-unified-en-0.6b-Q8_0.gguf",
+  "ane_dir": "~/.local/share/vox/models/parakeet-unified-en-0.6b.ane",
+  "mic_uid": "BuiltInMicrophoneDevice",
+  "minimal_punctuation": true,
+  "lowercase": true,
+  "clean_fillers": true,
+  "sounds": true,
+  "sound_volume": 0.35,
+  "double_tap_lock": true,
+  "vocabulary": [
+    "CLI",
+    "LLM",
+    "e2e"
+  ],
+  "replacements": {}
+}
