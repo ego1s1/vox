@@ -490,12 +490,61 @@ std::vector<std::string> load_recent_history(size_t max_items) {
 // In-process ANE Parakeet Engine + Keepalive Prewarmer
 // ============================================================================
 
+extern "C" __attribute__((weak)) bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int long_bucket);
+
+enum class InputTarget {
+    NativeEditable,
+    MaybeEditable,
+    NotEditable,
+};
+
+struct TargetProbe {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    ready  = false;
+    InputTarget             target = InputTarget::MaybeEditable;
+    std::string             app_name;
+    int                     ax_ms = 0;
+
+    void finish(InputTarget t, std::string app, int ms) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            target   = t;
+            app_name = std::move(app);
+            ax_ms    = ms;
+            ready    = true;
+        }
+        cv.notify_all();
+    }
+
+    InputTarget wait(std::string & app_inout, int & ax_ms_out) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::milliseconds(20), [&]() { return ready; });
+        if (ready) {
+            if (app_inout.empty() && !app_name.empty()) {
+                app_inout = app_name;
+            }
+            ax_ms_out = ax_ms;
+            return target;
+        }
+        ax_ms_out = 20;
+        return InputTarget::MaybeEditable;
+    }
+};
+
+struct StageTimings {
+    float mel_ms    = 0.0f;
+    float encode_ms = 0.0f;
+    float decode_ms = 0.0f;
+};
+
 struct DictationJob {
-    uint64_t           session_id;
-    std::vector<float> pcm;
-    Clock::time_point  released_at;
-    std::string        front_app;
-    int                stop_ms;
+    uint64_t                     session_id;
+    std::vector<float>           pcm;
+    Clock::time_point            released_at;
+    std::string                  front_app;
+    int                          stop_ms;
+    std::shared_ptr<TargetProbe> probe;
 };
 
 struct VoxEngine {
@@ -525,6 +574,8 @@ struct VoxEngine {
                        int audio_ms,
                        int stop_ms,
                        int infer_ms,
+                       StageTimings stg,
+                       std::shared_ptr<TargetProbe> probe,
                        Clock::time_point released_at)>
         on_result;
 
@@ -550,7 +601,7 @@ struct VoxEngine {
 
         struct transcribe_session_params sp;
         transcribe_session_params_init(&sp);
-        sp.n_threads = 1;
+        sp.n_threads = 4;
         st           = transcribe_session_init(model, &sp, &session);
         if (st != TRANSCRIBE_OK || !session) {
             vlog("failed to init session (status=%d)", static_cast<int>(st));
@@ -559,6 +610,12 @@ struct VoxEngine {
 
         prewarm_sync(false, true);
         prewarm_sync(true, true);
+        // Compile & cache VocabularyBias + warm decoder weights once at startup
+        {
+            int dummy_ms = 0;
+            StageTimings dummy_stg{};
+            (void) run_once(short_silence, c, dummy_ms, &dummy_stg);
+        }
         return true;
     }
 
@@ -616,25 +673,34 @@ struct VoxEngine {
         cv.notify_one();
     }
 
-    void prewarm_sync(bool long_bucket, bool force) {
+    void prewarm_sync(bool long_bucket, bool force, bool double_wake = false) {
         auto now = Clock::now();
         if (!force && has_run &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_run).count() < 1800) {
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_run).count() < 900) {
             return;
         }
-        const auto & pcm = long_bucket ? long_silence : short_silence;
-        struct transcribe_run_params rp;
-        transcribe_run_params_init(&rp);
-        rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
         auto t0 = Clock::now();
-        transcribe_run(session, pcm.data(), static_cast<int>(pcm.size()), &rp);
+        bool ok = transcribe_parakeet_prewarm_ane ? transcribe_parakeet_prewarm_ane(session, long_bucket ? 1 : 0) : false;
+        if (ok && double_wake) {
+            // Second immediate call ramps ANE into full turbo clock (6.4 ms)
+            transcribe_parakeet_prewarm_ane(session, long_bucket ? 1 : 0);
+        }
+        if (!ok) {
+            const auto & pcm = long_bucket ? long_silence : short_silence;
+            struct transcribe_run_params rp;
+            transcribe_run_params_init(&rp);
+            rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+            transcribe_run(session, pcm.data(), static_cast<int>(pcm.size()), &rp);
+        }
         auto dt  = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
         last_run = Clock::now();
         has_run  = true;
-        vlog("prewarm(%s) %lldms", long_bucket ? "T144" : "T60", static_cast<long long>(dt));
+        vlog("prewarm(%s,%s%s) %lldms", long_bucket ? "T144" : "T60", ok ? "ane" : "full",
+             (ok && double_wake) ? "x2" : "", static_cast<long long>(dt));
     }
 
-    std::string run_once(std::vector<float> pcm, const Config & c, int & infer_ms_out) {
+    std::string run_once(std::vector<float> pcm, const Config & c, int & infer_ms_out,
+                         StageTimings * stg_out = nullptr) {
         if (pcm.size() < 8000) {
             pcm.resize(8000, 0.0f);
         }
@@ -656,6 +722,15 @@ struct VoxEngine {
             static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
         last_run = Clock::now();
         has_run  = true;
+        if (stg_out) {
+            struct transcribe_timings tm;
+            transcribe_timings_init(&tm);
+            if (transcribe_get_timings(session, &tm) == TRANSCRIBE_OK) {
+                stg_out->mel_ms    = tm.mel_ms;
+                stg_out->encode_ms = tm.encode_ms;
+                stg_out->decode_ms = tm.decode_ms;
+            }
+        }
         if (st != TRANSCRIBE_OK) {
             vlog("transcribe_run failed (%d)", static_cast<int>(st));
             return "";
@@ -667,10 +742,11 @@ struct VoxEngine {
     void loop() {
         while (true) {
             DictationJob job;
-            bool has_job    = false;
-            bool do_prewarm = false;
-            bool long_bkt   = false;
-            bool force_warm = false;
+            bool has_job     = false;
+            bool do_prewarm  = false;
+            bool long_bkt    = false;
+            bool force_warm  = false;
+            bool double_wake = false;
 
             {
                 std::unique_lock<std::mutex> lk(mu);
@@ -693,12 +769,13 @@ struct VoxEngine {
                         recording_active = false;
                         continue;
                     }
-                    if (since_last >= 1800) {
-                        do_prewarm = true;
-                        long_bkt   = (held_ms >= 3800);
-                        force_warm = (held_ms < 400);
+                    if (since_last >= 900) {
+                        do_prewarm  = true;
+                        long_bkt    = (held_ms >= 3800);
+                        force_warm  = (held_ms < 400);
+                        double_wake = (held_ms < 400 && since_last >= 2000);
                     } else {
-                        auto wait_ms = std::max<long long>(50, 1850 - since_last);
+                        auto wait_ms = std::max<long long>(50, 920 - since_last);
                         cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                             return stop || !queue.empty() || !recording_active;
                         });
@@ -711,7 +788,7 @@ struct VoxEngine {
             }
 
             if (do_prewarm) {
-                prewarm_sync(long_bkt, force_warm);
+                prewarm_sync(long_bkt, force_warm, double_wake);
                 continue;
             }
             if (has_job) {
@@ -722,11 +799,12 @@ struct VoxEngine {
                 }
                 int audio_ms = static_cast<int>((job.pcm.size() * 1000) / 16000);
                 int infer_ms = 0;
-                std::string raw   = run_once(std::move(job.pcm), c, infer_ms);
+                StageTimings stg{};
+                std::string raw   = run_once(std::move(job.pcm), c, infer_ms, &stg);
                 std::string final = postprocess_text(raw, c);
                 if (on_result) {
                     on_result(job.session_id, std::move(raw), std::move(final), std::move(job.front_app),
-                              audio_ms, job.stop_ms, infer_ms, job.released_at);
+                              audio_ms, job.stop_ms, infer_ms, stg, std::move(job.probe), job.released_at);
                 }
             }
         }
@@ -738,8 +816,8 @@ struct VoxEngine {
 // ============================================================================
 
 struct AudioRecorder {
-    static constexpr int    kNumBuffers   = 4;
-    static constexpr UInt32 kBufferFrames = 320;  // 20 ms per buffer
+    static constexpr int    kNumBuffers   = 6;
+    static constexpr UInt32 kBufferFrames = 160;  // 10 ms per buffer (lower tail stop latency + 100 Hz HUD)
     static constexpr double kSampleRate   = 16000.0;
     static constexpr size_t kMaxSamples   = 16000 * 300;  // 5 min safety cap
     static constexpr int    kBands        = 9;
@@ -942,12 +1020,6 @@ NSString * to_ns(const std::string & s) {
     return ns ?: @"";
 }
 
-enum class InputTarget {
-    NativeEditable,
-    MaybeEditable,
-    NotEditable,
-};
-
 const char * input_target_name(InputTarget t) {
     switch (t) {
         case InputTarget::NativeEditable: return "editable";
@@ -988,15 +1060,10 @@ InputTarget detect_focused_target(std::string * app_name_out) {
     }
 
     AXUIElementRef elem = static_cast<AXUIElementRef>(focused_ref);
-    InputTarget result  = InputTarget::MaybeEditable;
+    AXUIElementSetMessagingTimeout(elem, 0.015f);
+    InputTarget result = InputTarget::MaybeEditable;
 
-    Boolean val_settable = false;
-    Boolean sel_settable = false;
-    bool is_settable =
-        (AXUIElementIsAttributeSettable(elem, kAXValueAttribute, &val_settable) == kAXErrorSuccess && val_settable) ||
-        (AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute, &sel_settable) == kAXErrorSuccess &&
-         sel_settable);
-
+    // Role-first 1-IPC fast path: avoids 2 extra Mach IPCs on native text fields & buttons
     CFTypeRef role_ref = nullptr;
     NSString * role    = nil;
     if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &role_ref) == kAXErrorSuccess && role_ref) {
@@ -1005,8 +1072,7 @@ InputTarget detect_focused_target(std::string * app_name_out) {
         }
     }
 
-    if (is_settable ||
-        [role isEqualToString:@"AXTextField"] ||
+    if ([role isEqualToString:@"AXTextField"] ||
         [role isEqualToString:@"AXTextArea"] ||
         [role isEqualToString:@"AXComboBox"] ||
         [role isEqualToString:@"AXSearchField"]) {
@@ -1032,7 +1098,14 @@ InputTarget detect_focused_target(std::string * app_name_out) {
                [role isEqualToString:@"AXSplitGroup"]) {
         result = InputTarget::NotEditable;
     } else {
-        result = InputTarget::MaybeEditable;
+        Boolean val_settable = false;
+        Boolean sel_settable = false;
+        bool is_settable =
+            (AXUIElementIsAttributeSettable(elem, kAXValueAttribute, &val_settable) == kAXErrorSuccess &&
+             val_settable) ||
+            (AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute, &sel_settable) == kAXErrorSuccess &&
+             sel_settable);
+        result = is_settable ? InputTarget::NativeEditable : InputTarget::MaybeEditable;
     }
 
     if (role_ref) {
@@ -1492,6 +1565,7 @@ enum class HudMode {
     std::vector<std::string> _recent;
     int                      _lastTotalMs;
     int                      _lastInferMs;
+    id<NSObject>             _latencyActivity;
 }
 - (void)rebuildMenu;
 - (void)beginSessionLocked:(BOOL)locked;
@@ -1624,6 +1698,8 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
                                    int audio_ms,
                                    int stop_ms,
                                    int infer_ms,
+                                   StageTimings stg,
+                                   std::shared_ptr<TargetProbe> probe,
                                    Clock::time_point released_at) {
         // Convert to ARC-retained NSStrings BEFORE crossing threads — zero C++ reference UAF!
         NSString * nsRaw  = to_ns(raw);
@@ -1638,12 +1714,14 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
                 if (!s->_recording) {
                     [s hideHud];
                 }
-                vlog("[#%llu] empty transcript (audio=%.2fs infer=%dms)",
-                     static_cast<unsigned long long>(sid), audio_ms / 1000.0, infer_ms);
+                vlog("[#%llu] empty transcript (audio=%.2fs infer=%dms mel=%.1f enc=%.1f dec=%.1f)",
+                     static_cast<unsigned long long>(sid), audio_ms / 1000.0, infer_ms,
+                     stg.mel_ms, stg.encode_ms, stg.decode_ms);
                 return;
             }
             std::string app_str = nsApp.length ? [nsApp UTF8String] : "";
-            InputTarget target  = detect_focused_target(&app_str);
+            int ax_ms           = 0;
+            InputTarget target  = probe ? probe->wait(app_str, ax_ms) : detect_focused_target(&app_str);
 
             auto p0 = Clock::now();
             deliver_text_now(nsText, target);
@@ -1662,9 +1740,10 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 
             std::string raw_str  = [nsRaw UTF8String];
             std::string text_str = [nsText UTF8String];
-            vlog("[#%llu] done audio=%.2fs stop=%dms infer=%dms paste=%dms total=%dms target=%s app=\"%s\"",
+            vlog("[#%llu] done audio=%.2fs stop=%dms infer=%dms(mel=%.1f enc=%.1f dec=%.1f) ax=%dms paste=%dms total=%dms target=%s app=\"%s\"",
                  static_cast<unsigned long long>(sid), audio_ms / 1000.0,
-                 stop_ms, infer_ms, paste_ms, total_ms, input_target_name(target), app_str.c_str());
+                 stop_ms, infer_ms, stg.mel_ms, stg.encode_ms, stg.decode_ms,
+                 ax_ms, paste_ms, total_ms, input_target_name(target), app_str.c_str());
 
             s->_lastInferMs = infer_ms;
             s->_lastTotalMs = total_ms;
@@ -1869,6 +1948,10 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         [_hudView beginClose];
         [self ensureHudTimerRunning];
     }
+    if (!_recording && _latencyActivity) {
+        [[NSProcessInfo processInfo] endActivity:_latencyActivity];
+        _latencyActivity = nil;
+    }
     [self setIconActive:NO ready:(_engine.session != nullptr)];
 }
 
@@ -1928,7 +2011,13 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     _recStarted = Clock::now();
     uint64_t sid = ++_sessionId;
 
-    // Wake ANE immediately in parallel before mic opens
+    // Tell XNU not to throttle or place Vox on E-cores during active dictation
+    if (!_latencyActivity) {
+        _latencyActivity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                              reason:@"Vox active dictation"];
+    }
+    // Wake ANE + P-cores immediately in parallel before mic opens
     _engine.notify_recording_started();
     vlog("[#%llu] fn_down (locked=%d)", static_cast<unsigned long long>(sid), locked ? 1 : 0);
 
@@ -1994,6 +2083,17 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         }
     });
 
+    // Probe focused AX target in parallel while audio stops & ANE runs (0 ms critical-path AX cost)
+    auto probe = std::make_shared<TargetProbe>();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        auto ax0        = Clock::now();
+        std::string app = app_name;
+        InputTarget t   = detect_focused_target(&app);
+        int ax_ms       = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ax0).count());
+        probe->finish(t, std::move(app), ax_ms);
+    });
+
     dispatch_async(_audioQueue, ^{
         int stop_ms            = 0;
         std::vector<float> pcm = self->_recorder.stop(sid, &stop_ms);
@@ -2017,7 +2117,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
             });
             return;
         }
-        self->_engine.enqueue(DictationJob{sid, std::move(pcm), released_at, app_name, stop_ms});
+        self->_engine.enqueue(DictationJob{sid, std::move(pcm), released_at, app_name, stop_ms, probe});
     });
 }
 
@@ -2169,7 +2269,8 @@ int main(int argc, const char ** argv) {
         return 0;
     }
 
-    if (argc >= 3 && std::strcmp(argv[1], "--bench") == 0) {
+    if (argc >= 3 && (std::strcmp(argv[1], "--bench") == 0 || std::strcmp(argv[1], "--bench-cold") == 0)) {
+        const bool cold_mode = (std::strcmp(argv[1], "--bench-cold") == 0);
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         Config cfg = load_config();
         std::vector<float> pcm;
@@ -2177,15 +2278,31 @@ int main(int argc, const char ** argv) {
             std::fprintf(stderr, "vox: failed to load wav %s\n", argv[2]);
             return 1;
         }
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         VoxEngine engine;
         if (!engine.load(cfg)) {
             return 1;
         }
         for (int i = 1; i <= 3; ++i) {
-            int ms          = 0;
-            std::string raw = engine.run_once(pcm, cfg, ms);
+            id<NSObject> act = nil;
+            if (cold_mode) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+                act = [[NSProcessInfo processInfo]
+                    beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                                      reason:@"Vox bench cold"];
+                engine.prewarm_sync(pcm.size() > 70400, true, true);
+            }
+            int ms = 0;
+            StageTimings stg{};
+            auto t0         = Clock::now();
+            std::string raw = engine.run_once(pcm, cfg, ms, &stg);
+            double wall_ms  = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (act) {
+                [[NSProcessInfo processInfo] endActivity:act];
+            }
             std::string out = postprocess_text(raw, cfg);
-            std::printf("run %d: infer=%d ms | raw=\"%s\" | final=\"%s\"\n", i, ms, raw.c_str(), out.c_str());
+            std::printf("run %d: wall=%.2f ms (mel=%.2f enc=%.2f dec=%.2f) | raw=\"%s\" | final=\"%s\"\n",
+                        i, wall_ms, stg.mel_ms, stg.encode_ms, stg.decode_ms, raw.c_str(), out.c_str());
         }
         engine.shutdown();
         return 0;

@@ -33,7 +33,7 @@ AppIcon.icns: scripts/make_icon.swift
 
 $(BIN): vox.mm Info.plist AppIcon.icns $(LIBS)
 	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources" "$(HOME)/.local/bin"
-	clang++ -std=c++17 -O3 -DNDEBUG -fobjc-arc \
+	clang++ -std=c++17 -O3 -mcpu=native -DNDEBUG -fobjc-arc \
 		-Iinclude vox.mm $(LIBS) $(FRAMEWORKS) -Wl,-ObjC \
 		-o "$(BIN).tmp"
 	mv "$(BIN).tmp" "$(BIN)"
