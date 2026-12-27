@@ -1646,14 +1646,17 @@ static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smo
         _scrollY    = std::max(0.0f, _scrollY + _scrollVel * dt);
     }
 
-    // Voice scale pulse ONLY in compact pill mode — keep expanded text card 1:1 razor-sharp with zero scale shimmer
-    float scaleBoost  = hasLiveText ? 0.0f : (0.030f * level);
-    float targetScale = (mode == HudMode::Closing) ? 0.90f : (1.0f + scaleBoost);
+    // Clean enter/exit scale only (no voice-volume border pulse/shimmer while recording)
+    float targetScale = (mode == HudMode::Closing) ? 0.90f : 1.0f;
     float stiffness   = (mode == HudMode::Closing) ? 280.0f : 360.0f;
-    float damping     = (mode == HudMode::Closing) ? 30.0f : 34.0f;
+    float damping     = (mode == HudMode::Closing) ? 30.0f : 38.0f;
     float acc         = (targetScale - _scale) * stiffness - _scaleVel * damping;
     _scaleVel        += acc * dt;
-    _scale            = std::clamp(_scale + _scaleVel * dt, 0.55f, 1.12f);
+    _scale            = std::clamp(_scale + _scaleVel * dt, 0.55f, 1.05f);
+    if (mode != HudMode::Closing && std::fabs(_scale - 1.0f) < 0.001f && std::fabs(_scaleVel) < 0.01f) {
+        _scale    = 1.0f;
+        _scaleVel = 0.0f;
+    }
 
     // Frame-rate independent exponential smoothing (identical feel at 60 Hz & 120 Hz)
     auto exp_lerp = [dt](float cur, float target, float rate) {
@@ -1720,9 +1723,12 @@ static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smo
     CGContextScaleCTM(ctx, _scale, _scale);
     CGContextTranslateCTM(ctx, -cx, -anchorY);
 
-    // Bottom-anchored pill that blooms smoothly UPWARD as lines wrap
-    CGRect pill        = CGRectMake(cx - pillW * 0.5, kPillBottomY, pillW, pillH);
-    CGFloat radius     = std::min<CGFloat>(16.0, pillH * 0.5);
+    // Bottom-anchored pill snapped to Retina half-points so hairline border never aliases/shimmers
+    CGFloat snapW      = std::round(pillW * 2.0) * 0.5;
+    CGFloat snapH      = std::round(pillH * 2.0) * 0.5;
+    CGFloat snapX      = std::round((cx - snapW * 0.5) * 2.0) * 0.5;
+    CGRect pill        = CGRectMake(snapX, kPillBottomY, snapW, snapH);
+    CGFloat radius     = std::min<CGFloat>(16.0, snapH * 0.5);
     CGPathRef pillPath = CGPathCreateWithRoundedRect(pill, radius, radius, nullptr);
     CGFloat compactCy  = kPillBottomY + kCompactPillH * 0.5;
 
@@ -1752,18 +1758,18 @@ static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smo
                                 CGPointMake(cx, CGRectGetMaxY(pill) - std::min<CGFloat>(28.0, pillH * 0.5)), 0);
     CGGradientRelease(sheen);
 
-    // Voice-reactive pure-white radial inner aura anchored behind the bottom waveform
+    // Subtle radial glow behind the waveform bars (kept tight so it never bleeds into the outer border)
     const bool showLive = (_textAlpha > 0.04f && _liveText.length > 0 && _mode != HudMode::Copied);
     const CGFloat morph = showLive ? std::clamp<CGFloat>((pillH - kCompactPillH) / 26.0, 0.0, 1.0) : 0.0;
     CGFloat waveCy      = showLive ? (kPillBottomY + kFooterWaveH * 0.5) : compactCy;
-    CGFloat glowAlpha   = 0.05 + 0.14 * _aura;
+    CGFloat glowAlpha   = 0.03 + 0.06 * _aura;
     CGFloat glowColors[8] = {
         1.0, 1.0, 1.0, glowAlpha,
         1.0, 1.0, 1.0, 0.0,
     };
     CGGradientRef glow = CGGradientCreateWithColorComponents(cs, glowColors, sheenLocs, 2);
     CGContextDrawRadialGradient(ctx, glow, CGPointMake(cx, waveCy), 0.0,
-                                CGPointMake(cx, waveCy), 24.0 + 22.0 * _aura, 0);
+                                CGPointMake(cx, waveCy), 18.0 + 8.0 * _aura, 0);
     CGGradientRelease(glow);
 
     if (_mode == HudMode::Copied) {
@@ -1852,7 +1858,7 @@ static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smo
             CGContextSaveGState(ctx);
             CGContextClipToRect(ctx, textVp);
 
-            CGFloat lum         = std::min<CGFloat>(1.0, (0.94 + 0.06 * _textPulse) * textVis);
+            CGFloat lum         = 0.96 * textVis;
             CGColorRef whiteCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, lum);
             NSDictionary * attrs = @{
                 (__bridge id) kCTFontAttributeName : _liveFont,
@@ -1935,13 +1941,15 @@ static constexpr CGFloat kMaxTextVpH   = 152.0;  // ~6 generous lines before smo
     CGColorSpaceRelease(cs);
     CGContextRestoreGState(ctx);
 
-    // Crisp monochrome hairline rim (flares white on enter/copy, subtly responds to voice & live text)
-    CGFloat rimAlpha = _locked ? (0.36 + 0.18 * std::sin(_phase * 1.2f))
-                               : (0.15 + 0.34 * _rimFlash + 0.12 * _aura + 0.08 * _textPulse);
-    CGContextAddPath(ctx, pillPath);
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, std::min<CGFloat>(0.85, rimAlpha));
-    CGContextSetLineWidth(ctx, _locked ? 1.2 : 0.9);
+    // Static, flicker-free 1 pt monochrome hairline rim inset cleanly inside the pill edge
+    CGRect rimRect    = CGRectInset(pill, 0.5, 0.5);
+    CGFloat rimRadius = std::max<CGFloat>(0.0, radius - 0.5);
+    CGPathRef rimPath = CGPathCreateWithRoundedRect(rimRect, rimRadius, rimRadius, nullptr);
+    CGContextAddPath(ctx, rimPath);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, _locked ? 0.24 : 0.16);
+    CGContextSetLineWidth(ctx, 1.0);
     CGContextStrokePath(ctx);
+    CGPathRelease(rimPath);
     CGPathRelease(pillPath);
 
     CGContextRestoreGState(ctx);
