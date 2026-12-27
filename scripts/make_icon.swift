@@ -21,7 +21,6 @@ func renderIcon(size: Int) -> Data {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let ctx = NSGraphicsContext.current!.cgContext
 
-    // macOS standard icon inset + squircle-like rounded rect
     let pad = s * 0.098
     let rect = CGRect(x: pad, y: pad, width: s - 2 * pad, height: s - 2 * pad)
     let radius = rect.width * 0.225
@@ -32,14 +31,14 @@ func renderIcon(size: Int) -> Data {
     ctx.setShadow(
         offset: CGSize(width: 0, height: -s * 0.018),
         blur: s * 0.035,
-        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.42)
+        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.45)
     )
     ctx.addPath(path)
-    ctx.setFillColor(CGColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 1.0))
+    ctx.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.04, alpha: 1.0))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Deep obsidian-charcoal vertical gradient inside squircle
+    // Pure monochrome obsidian-black gradient inside squircle
     ctx.saveGState()
     ctx.addPath(path)
     ctx.clip()
@@ -48,8 +47,8 @@ func renderIcon(size: Int) -> Data {
     let bgGrad = CGGradient(
         colorsSpace: cs,
         colors: [
-            CGColor(red: 0.14, green: 0.15, blue: 0.19, alpha: 1.0),
-            CGColor(red: 0.06, green: 0.07, blue: 0.09, alpha: 1.0),
+            CGColor(red: 0.12, green: 0.12, blue: 0.12, alpha: 1.0),
+            CGColor(red: 0.03, green: 0.03, blue: 0.03, alpha: 1.0),
         ] as CFArray,
         locations: [0.0, 1.0]
     )!
@@ -60,12 +59,12 @@ func renderIcon(size: Int) -> Data {
         options: []
     )
 
-    // Soft radial ambient glow behind waveform
+    // Soft pure-white ambient glow behind waveform
     let glowGrad = CGGradient(
         colorsSpace: cs,
         colors: [
-            CGColor(red: 1.0, green: 0.36, blue: 0.24, alpha: 0.28),
-            CGColor(red: 1.0, green: 0.36, blue: 0.24, alpha: 0.0),
+            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16),
+            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.0),
         ] as CFArray,
         locations: [0.0, 1.0]
     )!
@@ -78,14 +77,15 @@ func renderIcon(size: Int) -> Data {
         options: []
     )
 
-    // Crisp 1px top highlight rim
+    // Crisp monochrome border highlight
     ctx.addPath(path)
-    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.16))
     ctx.setLineWidth(max(1.0, s * 0.008))
     ctx.strokePath()
 
-    // 5 symmetrical voice waveform pill bars (center bar accented coral-red)
-    let heights: [CGFloat] = [0.22, 0.44, 0.62, 0.44, 0.22]
+    // 5 symmetrical pure-white waveform pill bars (monochrome, subtle opacity hierarchy)
+    let heights: [CGFloat] = [0.22, 0.44, 0.64, 0.44, 0.22]
+    let alphas:  [CGFloat] = [0.72, 0.88, 1.00, 0.88, 0.72]
     let barW = rect.width * 0.088
     let gap = rect.width * 0.062
     let totalW = CGFloat(heights.count) * barW + CGFloat(heights.count - 1) * gap
@@ -102,16 +102,15 @@ func renderIcon(size: Int) -> Data {
         ctx.addPath(bPath)
         ctx.clip()
 
-        let barColors: [CGColor] = (i == 2)
-            ? [
-                CGColor(red: 1.0, green: 0.48, blue: 0.32, alpha: 1.0),
-                CGColor(red: 0.96, green: 0.25, blue: 0.22, alpha: 1.0),
-            ]
-            : [
-                CGColor(red: 0.98, green: 0.98, blue: 1.0, alpha: 1.0),
-                CGColor(red: 0.80, green: 0.83, blue: 0.89, alpha: 1.0),
-            ]
-        let barGrad = CGGradient(colorsSpace: cs, colors: barColors as CFArray, locations: [0.0, 1.0])!
+        let a = alphas[i]
+        let barGrad = CGGradient(
+            colorsSpace: cs,
+            colors: [
+                CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: a),
+                CGColor(red: 0.82, green: 0.82, blue: 0.82, alpha: a),
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        )!
         ctx.drawLinearGradient(
             barGrad,
             start: CGPoint(x: bx, y: bRect.maxY),

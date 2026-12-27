@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <pthread/qos.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,12 +17,14 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -32,6 +35,25 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+constexpr int64_t kSyntheticEventTag = 0x564F5831;  // 'VOX1'
+
+void vlog(const char * fmt, ...) {
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
+    struct tm tm_now{};
+    localtime_r(&tv.tv_sec, &tm_now);
+    char prefix[32];
+    std::snprintf(prefix, sizeof(prefix), "%02d:%02d:%02d.%03d vox: ",
+                  tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, static_cast<int>(tv.tv_usec / 1000));
+    std::fputs(prefix, stderr);
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stderr);
+    std::fflush(stderr);
+}
 
 std::string expand_tilde(const std::string & p) {
     if (!p.empty() && p[0] == '~') {
@@ -274,7 +296,6 @@ bool is_trim_punct_ascii(char c) {
 }
 
 bool starts_with_smart_quote(const std::string & s) {
-    // UTF-8 “ (E2 80 9C), ” (E2 80 9D), ‘ (E2 80 98), ’ (E2 80 99)
     if (s.size() >= 3 && static_cast<uint8_t>(s[0]) == 0xE2 && static_cast<uint8_t>(s[1]) == 0x80) {
         uint8_t b = static_cast<uint8_t>(s[2]);
         return b == 0x9C || b == 0x9D || b == 0x98 || b == 0x99;
@@ -325,13 +346,11 @@ std::string clean_token_minimal_punct(std::string tok) {
             break;
         }
     }
-    // Turn "!?" or "?!" into "?"
     while (tok.size() >= 2 && ((tok[tok.size() - 2] == '!' && tok.back() == '?') ||
                                (tok[tok.size() - 2] == '?' && tok.back() == '!'))) {
         tok.resize(tok.size() - 2);
         tok.push_back('?');
     }
-    // Strip punctuation directly before closing ')' or ']'
     if (tok.size() >= 2 && (tok.back() == ')' || tok.back() == ']')) {
         char close = tok.back();
         tok.pop_back();
@@ -341,7 +360,6 @@ std::string clean_token_minimal_punct(std::string tok) {
         }
         tok.push_back(close);
     }
-    // Drop pure-punctuation / standalone-dash tokens (except "?")
     bool only_punct = !tok.empty() && tok != "?";
     for (char c : tok) {
         if (!is_trim_punct_ascii(c) && c != '?' && c != '-') {
@@ -362,7 +380,6 @@ std::string postprocess_text(std::string text, const Config & cfg) {
     }
     text = apply_replacements(text, cfg.replacements);
 
-    // Replace UTF-8 em-dash (E2 80 94) and en-dash (E2 80 93) with spaces when minimal_punctuation is on
     if (cfg.minimal_punctuation) {
         std::string no_dash;
         no_dash.reserve(text.size());
@@ -474,20 +491,22 @@ std::vector<std::string> load_recent_history(size_t max_items) {
 // ============================================================================
 
 struct DictationJob {
+    uint64_t           session_id;
     std::vector<float> pcm;
     Clock::time_point  released_at;
     std::string        front_app;
+    int                stop_ms;
 };
 
 struct VoxEngine {
     struct transcribe_model *   model   = nullptr;
     struct transcribe_session * session = nullptr;
 
-    std::mutex              mu;
-    std::condition_variable cv;
-    bool                    stop             = false;
-    bool                    recording_active = false;
-    Clock::time_point       recording_started{};
+    std::mutex               mu;
+    std::condition_variable  cv;
+    bool                     stop             = false;
+    bool                     recording_active = false;
+    Clock::time_point        recording_started{};
     std::deque<DictationJob> queue;
 
     Clock::time_point last_run{};
@@ -499,10 +518,12 @@ struct VoxEngine {
     std::mutex cfg_mu;
     Config     cfg;
 
-    std::function<void(const std::string & raw,
+    std::function<void(uint64_t sid,
+                       const std::string & raw,
                        const std::string & text,
                        const std::string & app,
                        int audio_ms,
+                       int stop_ms,
                        int infer_ms,
                        Clock::time_point released_at)>
         on_result;
@@ -523,8 +544,7 @@ struct VoxEngine {
 
         transcribe_status st = transcribe_model_load_file(c.model_path.c_str(), &lp, &model);
         if (st != TRANSCRIBE_OK || !model) {
-            std::fprintf(stderr, "vox: failed to load model %s (status=%d)\n",
-                         c.model_path.c_str(), static_cast<int>(st));
+            vlog("failed to load model %s (status=%d)", c.model_path.c_str(), static_cast<int>(st));
             return false;
         }
 
@@ -533,7 +553,7 @@ struct VoxEngine {
         sp.n_threads = 1;
         st           = transcribe_session_init(model, &sp, &session);
         if (st != TRANSCRIBE_OK || !session) {
-            std::fprintf(stderr, "vox: failed to init session (status=%d)\n", static_cast<int>(st));
+            vlog("failed to init session (status=%d)", static_cast<int>(st));
             return false;
         }
 
@@ -608,11 +628,10 @@ struct VoxEngine {
         rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
         auto t0 = Clock::now();
         transcribe_run(session, pcm.data(), static_cast<int>(pcm.size()), &rp);
-        auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        auto dt  = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
         last_run = Clock::now();
         has_run  = true;
-        std::fprintf(stderr, "vox: prewarm(%s) %lld ms\n", long_bucket ? "T144" : "T60",
-                     static_cast<long long>(dt));
+        vlog("prewarm(%s) %lldms", long_bucket ? "T144" : "T60", static_cast<long long>(dt));
     }
 
     std::string run_once(std::vector<float> pcm, const Config & c, int & infer_ms_out) {
@@ -638,7 +657,7 @@ struct VoxEngine {
         last_run = Clock::now();
         has_run  = true;
         if (st != TRANSCRIBE_OK) {
-            std::fprintf(stderr, "vox: transcribe_run failed (%d)\n", static_cast<int>(st));
+            vlog("transcribe_run failed (%d)", static_cast<int>(st));
             return "";
         }
         const char * txt = transcribe_full_text(session);
@@ -670,7 +689,7 @@ struct VoxEngine {
                                                 Clock::now() - last_run)
                                                 .count()
                                           : 999999;
-                    if (held_ms > 20000) {
+                    if (held_ms > 25000) {
                         recording_active = false;
                         continue;
                     }
@@ -706,7 +725,8 @@ struct VoxEngine {
                 std::string raw   = run_once(std::move(job.pcm), c, infer_ms);
                 std::string final = postprocess_text(raw, c);
                 if (on_result) {
-                    on_result(raw, final, job.front_app, audio_ms, infer_ms, job.released_at);
+                    on_result(job.session_id, raw, final, job.front_app,
+                              audio_ms, job.stop_ms, infer_ms, job.released_at);
                 }
             }
         }
@@ -714,19 +734,22 @@ struct VoxEngine {
 };
 
 // ============================================================================
-// Low-latency 16 kHz Mono Float32 AudioQueue Recorder
+// Race-free 16 kHz Mono Float32 AudioQueue Recorder + Live RMS Level Meter
 // ============================================================================
 
 struct AudioRecorder {
-    static constexpr int    kNumBuffers    = 3;
-    static constexpr UInt32 kBufferFrames  = 320;  // 20 ms per buffer for instant stop flush
-    static constexpr double kSampleRate    = 16000.0;
+    static constexpr int    kNumBuffers   = 4;
+    static constexpr UInt32 kBufferFrames = 320;  // 20 ms per buffer
+    static constexpr double kSampleRate   = 16000.0;
 
+    std::mutex          dispose_mu;   // serializes async dispose vs next start (0 ms on stop!)
     AudioQueueRef       queue = nullptr;
     AudioQueueBufferRef bufs[kNumBuffers]{};
     std::mutex          pcm_mu;
     std::vector<float>  pcm;
     std::atomic<bool>   active{false};
+    std::atomic<float>  live_level{0.0f};
+    uint64_t            active_sid = 0;
 
     static void callback(void * user_data,
                          AudioQueueRef q,
@@ -738,6 +761,15 @@ struct AudioRecorder {
         if (buf->mAudioDataByteSize > 0) {
             const auto * samples = static_cast<const float *>(buf->mAudioData);
             size_t count         = buf->mAudioDataByteSize / sizeof(float);
+            double sum_sq        = 0.0;
+            for (size_t i = 0; i < count; ++i) {
+                float s = samples[i];
+                sum_sq += static_cast<double>(s) * static_cast<double>(s);
+            }
+            float rms  = count > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count))) : 0.0f;
+            float norm = std::min(1.0f, std::pow(rms * 9.5f, 0.72f));
+            self->live_level.store(norm, std::memory_order_relaxed);
+
             std::lock_guard<std::mutex> lk(self->pcm_mu);
             self->pcm.insert(self->pcm.end(), samples, samples + count);
         }
@@ -746,15 +778,18 @@ struct AudioRecorder {
         }
     }
 
-    bool start(const std::string & mic_uid) {
+    bool start(const std::string & mic_uid, uint64_t sid) {
+        std::lock_guard<std::mutex> dlk(dispose_mu);
         if (active.load()) {
             return true;
         }
+        auto t0 = Clock::now();
         {
             std::lock_guard<std::mutex> lk(pcm_mu);
             pcm.clear();
-            pcm.reserve(240000);  // 15 s pre-reserved, zero realloc during recording
+            pcm.reserve(240000);
         }
+        live_level.store(0.0f, std::memory_order_relaxed);
 
         AudioStreamBasicDescription fmt{};
         fmt.mSampleRate       = kSampleRate;
@@ -768,15 +803,20 @@ struct AudioRecorder {
 
         OSStatus st = AudioQueueNewInput(&fmt, callback, this, nullptr, nullptr, 0, &queue);
         if (st != noErr || !queue) {
-            std::fprintf(stderr, "vox: AudioQueueNewInput failed (%d)\n", static_cast<int>(st));
+            vlog("[#%llu] AudioQueueNewInput failed (%d)", static_cast<unsigned long long>(sid),
+                 static_cast<int>(st));
             return false;
         }
 
         if (!mic_uid.empty()) {
             CFStringRef uid_ref = CFStringCreateWithCString(nullptr, mic_uid.c_str(), kCFStringEncodingUTF8);
             if (uid_ref) {
-                (void) AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid_ref,
-                                             sizeof(uid_ref));
+                OSStatus pst = AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid_ref,
+                                                     sizeof(uid_ref));
+                if (pst != noErr) {
+                    vlog("[#%llu] mic_uid '%s' unavailable (%d), using default input",
+                         static_cast<unsigned long long>(sid), mic_uid.c_str(), static_cast<int>(pst));
+                }
                 CFRelease(uid_ref);
             }
         }
@@ -786,28 +826,40 @@ struct AudioRecorder {
             if (AudioQueueAllocateBuffer(queue, byte_sz, &bufs[i]) != noErr) {
                 AudioQueueDispose(queue, true);
                 queue = nullptr;
+                vlog("[#%llu] AudioQueueAllocateBuffer failed", static_cast<unsigned long long>(sid));
                 return false;
             }
             AudioQueueEnqueueBuffer(queue, bufs[i], 0, nullptr);
         }
 
+        active_sid = sid;
         active.store(true, std::memory_order_release);
         st = AudioQueueStart(queue, nullptr);
         if (st != noErr) {
             active.store(false, std::memory_order_release);
             AudioQueueDispose(queue, true);
             queue = nullptr;
-            std::fprintf(stderr, "vox: AudioQueueStart failed (%d)\n", static_cast<int>(st));
+            vlog("[#%llu] AudioQueueStart failed (%d)", static_cast<unsigned long long>(sid),
+                 static_cast<int>(st));
             return false;
         }
+        auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        vlog("[#%llu] audio_start %lldms", static_cast<unsigned long long>(sid), static_cast<long long>(dt));
         return true;
     }
 
-    std::vector<float> stop() {
+    std::vector<float> stop(uint64_t expected_sid, int * stop_ms_out = nullptr) {
+        auto t0 = Clock::now();
         std::vector<float> out;
-        if (!active.exchange(false, std::memory_order_acq_rel)) {
+        if (!active.load(std::memory_order_acquire)) {
             return out;
         }
+        if (expected_sid != 0 && active_sid != expected_sid) {
+            return out;
+        }
+        active.store(false, std::memory_order_release);
+        live_level.store(0.0f, std::memory_order_relaxed);
+
         AudioQueueRef old_q = queue;
         queue               = nullptr;
         if (old_q) {
@@ -817,8 +869,14 @@ struct AudioRecorder {
             std::lock_guard<std::mutex> lk(pcm_mu);
             out.swap(pcm);
         }
+        int dt = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+        if (stop_ms_out) {
+            *stop_ms_out = dt;
+        }
         if (old_q) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                std::lock_guard<std::mutex> dlk(this->dispose_mu);
                 AudioQueueDispose(old_q, true);
             });
         }
@@ -827,16 +885,16 @@ struct AudioRecorder {
 };
 
 // ============================================================================
-// Instant Paste + Clipboard Restore (off Universal Clipboard)
+// Instant Synthetic Cmd+V Paste (clean private event source + 350ms restore)
 // ============================================================================
 
 void paste_text_now(const std::string & text) {
     if (text.empty()) {
         return;
     }
-    NSPasteboard * pb         = [NSPasteboard generalPasteboard];
-    NSString * prev_str       = [pb stringForType:NSPasteboardTypeString];
-    NSString * ns_text        = [NSString stringWithUTF8String:text.c_str()];
+    NSPasteboard * pb   = [NSPasteboard generalPasteboard];
+    NSString * prev_str = [pb stringForType:NSPasteboardTypeString];
+    NSString * ns_text  = [NSString stringWithUTF8String:text.c_str()];
 
     [pb clearContents];
     [pb setString:ns_text forType:NSPasteboardTypeString];
@@ -844,11 +902,13 @@ void paste_text_now(const std::string & text) {
     [pb setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
     NSInteger our_change = [pb changeCount];
 
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef down      = CGEventCreateKeyboardEvent(src, 9, true);   // 'v'
     CGEventRef up        = CGEventCreateKeyboardEvent(src, 9, false);
     CGEventSetFlags(down, kCGEventFlagMaskCommand);
     CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventSetIntegerValueField(down, kCGEventSourceUserData, kSyntheticEventTag);
+    CGEventSetIntegerValueField(up, kCGEventSourceUserData, kSyntheticEventTag);
     CGEventPost(kCGHIDEventTap, down);
     CGEventPost(kCGHIDEventTap, up);
     CFRelease(down);
@@ -858,7 +918,7 @@ void paste_text_now(const std::string & text) {
     }
 
     if (prev_str) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
             NSPasteboard * pb2 = [NSPasteboard generalPasteboard];
             if ([pb2 changeCount] == our_change) {
@@ -948,45 +1008,163 @@ bool load_wav_16k(const std::string & path, std::vector<float> & out) {
 }  // namespace
 
 // ============================================================================
-// Minimal Native AppKit Controller (Menu Bar + Tiny Floating Pill + CGEventTap)
+// Pure Monochrome Black-and-White 60fps Audio-Reactive Floating Pill HUD
+// ============================================================================
+
+@interface VoxHudView : NSView {
+@public
+    float _bars[7];
+    float _phase;
+    BOOL  _processing;
+    BOOL  _locked;
+}
+- (void)tickWithLevel:(float)level processing:(BOOL)processing locked:(BOOL)locked;
+@end
+
+@implementation VoxHudView
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        for (int i = 0; i < 7; ++i) {
+            _bars[i] = 0.16f;
+        }
+    }
+    return self;
+}
+
+- (BOOL)isOpaque {
+    return NO;
+}
+
+- (void)tickWithLevel:(float)level processing:(BOOL)processing locked:(BOOL)locked {
+    _processing = processing;
+    _locked     = locked;
+    _phase += processing ? 0.28f : 0.14f;
+
+    static constexpr float kProfile[7] = {0.38f, 0.66f, 0.90f, 1.00f, 0.90f, 0.66f, 0.38f};
+    for (int i = 0; i < 7; ++i) {
+        float target;
+        if (processing) {
+            float wave = 0.5f + 0.5f * std::sin(_phase - static_cast<float>(i) * 0.65f);
+            target     = 0.20f + 0.65f * wave * kProfile[i];
+        } else {
+            float idle = 0.16f + 0.06f * (0.5f + 0.5f * std::sin(_phase + static_cast<float>(i) * 0.85f));
+            float mod  = 0.78f + 0.22f * std::sin(_phase * 1.9f + static_cast<float>(i) * 1.35f);
+            target     = std::min(1.0f, idle + level * 0.86f * kProfile[i] * mod);
+        }
+        float alpha = (target > _bars[i]) ? 0.48f : 0.24f;
+        _bars[i] += (target - _bars[i]) * alpha;
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void) dirtyRect;
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGRect b         = NSRectToCGRect(self.bounds);
+    CGRect pill      = CGRectInset(b, 1.0, 1.0);
+    CGFloat radius   = pill.size.height * 0.5;
+    CGPathRef path   = CGPathCreateWithRoundedRect(pill, radius, radius, nullptr);
+
+    // Pure matte black pill
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path);
+    CGContextSetRGBFillColor(ctx, 0.05, 0.05, 0.05, 0.94);
+    CGContextFillPath(ctx);
+
+    // Crisp monochrome white hairline border (brighter when hands-free locked)
+    CGContextAddPath(ctx, path);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, _locked ? 0.42 : 0.18);
+    CGContextSetLineWidth(ctx, _locked ? 1.25 : 0.85);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    CGPathRelease(path);
+
+    // 7 pure-white rounded waveform bars
+    constexpr int     kBars = 7;
+    constexpr CGFloat kBarW = 3.0;
+    constexpr CGFloat kGap  = 4.0;
+    CGFloat totalW          = kBars * kBarW + (kBars - 1) * kGap;
+    CGFloat startX          = (b.size.width - totalW) * 0.5;
+    CGFloat maxH            = b.size.height - 11.0;
+
+    for (int i = 0; i < kBars; ++i) {
+        CGFloat h   = std::max<CGFloat>(3.0, maxH * static_cast<CGFloat>(_bars[i]));
+        CGFloat x   = startX + i * (kBarW + kGap);
+        CGFloat y   = (b.size.height - h) * 0.5;
+        CGRect rect = CGRectMake(x, y, kBarW, h);
+        CGPathRef p = CGPathCreateWithRoundedRect(rect, kBarW * 0.5, kBarW * 0.5, nullptr);
+
+        CGFloat alpha = _processing ? (0.45 + 0.55 * _bars[i]) : (0.68 + 0.32 * _bars[i]);
+        CGContextAddPath(ctx, p);
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, alpha);
+        CGContextFillPath(ctx);
+        CGPathRelease(p);
+    }
+}
+
+@end
+
+// ============================================================================
+// Native AppKit Controller (Menu Bar + Monochrome HUD + Zero-Race CGEventTap)
 // ============================================================================
 
 @interface VoxController : NSObject <NSApplicationDelegate> {
 @public
-    VoxEngine        _engine;
-    AudioRecorder    _recorder;
-    Config           _cfg;
-    NSStatusItem *   _statusItem;
-    NSPanel *        _hudPanel;
-    NSView *         _hudDot;
-    CFMachPortRef    _eventTap;
-    CFRunLoopSourceRef _tapSource;
-    NSTimer *        _permTimer;
+    VoxEngine          _engine;
+    AudioRecorder      _recorder;
+    Config             _cfg;
+    dispatch_queue_t   _audioQueue;
 
-    bool              _fnDown;
-    bool              _recording;
-    bool              _locked;
-    Clock::time_point _recStarted;
-    Clock::time_point _lastTapUp;
-    bool              _hasLastTap;
+    NSStatusItem *     _statusItem;
+    NSPanel *          _hudPanel;
+    VoxHudView *       _hudView;
+    NSTimer *          _hudTimer;
+    BOOL               _hudProcessing;
+    BOOL               _hudLocked;
+
+    CFMachPortRef      _eventTap;
+    CFRunLoopSourceRef _tapSource;
+    NSTimer *          _permTimer;
+
+    bool               _fnDown;
+    bool               _recording;
+    bool               _locked;
+    uint64_t           _sessionId;
+    Clock::time_point  _recStarted;
+    Clock::time_point  _lastTapUp;
+    bool               _hasLastTap;
 
     std::vector<std::string> _recent;
     int                      _lastTotalMs;
     int                      _lastInferMs;
 }
 - (void)rebuildMenu;
-- (void)startRecordingLocked:(BOOL)locked;
-- (void)finishRecording;
-- (void)cancelRecording;
+- (void)beginSessionLocked:(BOOL)locked;
+- (void)endSessionCommit:(BOOL)commit reason:(const char *)reason;
 - (void)pasteLast;
+- (void)showHudProcessing:(BOOL)processing locked:(BOOL)locked;
+- (void)hideHud;
 @end
 
 static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef event, void * refcon) {
     VoxController * self = (__bridge VoxController *) refcon;
+
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        vlog("tap_reenable (type=%u)", static_cast<unsigned>(type));
         if (self->_eventTap) {
             CGEventTapEnable(self->_eventTap, true);
         }
+        if (!self->_recording) {
+            self->_fnDown = false;
+        }
+        return event;
+    }
+
+    // Never react to our own synthetic Cmd+V paste events
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kSyntheticEventTag) {
         return event;
     }
 
@@ -1004,55 +1182,61 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         }
         // Esc while recording -> cancel
         if (keycode == 53 && self->_recording) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self cancelRecording]; });
+            [self endSessionCommit:NO reason:"esc"];
             return nullptr;
         }
-        // Another key pressed right after Fn -> Fn chord (e.g. Fn+Delete / Fn+Arrow), abort silently
+        // Another key pressed right after Fn -> Fn chord (e.g. Fn+Delete / Fn+Arrow), abort cleanly
         if (self->_recording && !self->_locked) {
-            auto held = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - self->_recStarted).count();
+            auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - self->_recStarted)
+                            .count();
             if (held < 300) {
-                dispatch_async(dispatch_get_main_queue(), ^{ [self cancelRecording]; });
+                [self endSessionCommit:NO reason:"fn_chord_key"];
             }
         }
         return event;
     }
 
     if (type == kCGEventFlagsChanged) {
-        bool fn_now    = (flags & kCGEventFlagMaskSecondaryFn) != 0;
-        bool other_mod = (flags & kOtherMods) != 0;
+        int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        bool is_fn_key  = (keycode == 63 || keycode == 179);
+        bool fn_now     = (flags & kCGEventFlagMaskSecondaryFn) != 0;
+        bool other_mod  = (flags & kOtherMods) != 0;
 
-        if (fn_now && !self->_fnDown) {
+        if (is_fn_key && fn_now && !self->_fnDown) {
             self->_fnDown = true;
             if (other_mod) {
                 return event;
             }
             if (self->_recording && self->_locked) {
-                dispatch_async(dispatch_get_main_queue(), ^{ [self finishRecording]; });
+                [self endSessionCommit:YES reason:"unlock_tap"];
                 return event;
             }
-            auto now      = Clock::now();
-            bool dbl_tap  = self->_cfg.double_tap_lock && self->_hasLastTap &&
+            auto now     = Clock::now();
+            bool dbl_tap = self->_cfg.double_tap_lock && self->_hasLastTap &&
                            std::chrono::duration_cast<std::chrono::milliseconds>(now - self->_lastTapUp).count() < 350;
             self->_hasLastTap = false;
-            dispatch_async(dispatch_get_main_queue(), ^{ [self startRecordingLocked:dbl_tap]; });
-        } else if (!fn_now && self->_fnDown) {
+            [self beginSessionLocked:dbl_tap];
+        } else if (!fn_now && (self->_fnDown || (self->_recording && !self->_locked))) {
             self->_fnDown = false;
             if (self->_recording && !self->_locked) {
                 auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 Clock::now() - self->_recStarted)
                                 .count();
-                if (held < 180 && self->_cfg.double_tap_lock) {
+                if (held < 160 && self->_cfg.double_tap_lock) {
                     self->_lastTapUp  = Clock::now();
                     self->_hasLastTap = true;
-                    dispatch_async(dispatch_get_main_queue(), ^{ [self cancelRecording]; });
+                    [self endSessionCommit:NO reason:"short_tap"];
                 } else {
-                    dispatch_async(dispatch_get_main_queue(), ^{ [self finishRecording]; });
+                    [self endSessionCommit:YES reason:"fn_up"];
                 }
             }
         } else if (fn_now && other_mod && self->_recording && !self->_locked) {
-            auto held = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - self->_recStarted).count();
+            auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - self->_recStarted)
+                            .count();
             if (held < 300) {
-                dispatch_async(dispatch_get_main_queue(), ^{ [self cancelRecording]; });
+                [self endSessionCommit:NO reason:"fn_chord_mod"];
             }
         }
     }
@@ -1063,21 +1247,29 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void) note;
+    setvbuf(stderr, nullptr, _IOLBF, 0);
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    _audioQueue = dispatch_queue_create("com.local.vox.audio", attr);
 
     _cfg         = load_config();
     _recent      = load_recent_history(8);
     _lastTotalMs = 0;
     _lastInferMs = 0;
+    _sessionId   = 0;
 
     [self setupStatusItem];
     [self setupHudPanel];
 
     __weak VoxController * weakSelf = self;
-    _engine.on_result = [weakSelf](const std::string & raw,
+    _engine.on_result = [weakSelf](uint64_t sid,
+                                   const std::string & raw,
                                    const std::string & text,
                                    const std::string & app,
                                    int audio_ms,
+                                   int stop_ms,
                                    int infer_ms,
                                    Clock::time_point released_at) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1085,8 +1277,12 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
             if (!s) {
                 return;
             }
-            [s hideHud];
+            if (!s->_recording) {
+                [s hideHud];
+            }
             if (text.empty()) {
+                vlog("[#%llu] empty transcript (audio=%.2fs infer=%dms)",
+                     static_cast<unsigned long long>(sid), audio_ms / 1000.0, infer_ms);
                 return;
             }
             auto p0 = Clock::now();
@@ -1096,8 +1292,9 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
             int total_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - released_at).count());
 
-            std::fprintf(stderr, "vox: audio=%.2fs infer=%dms paste=%dms total=%dms\n",
-                         audio_ms / 1000.0, infer_ms, paste_ms, total_ms);
+            vlog("[#%llu] done audio=%.2fs stop=%dms infer=%dms paste=%dms total=%dms app=\"%s\"",
+                 static_cast<unsigned long long>(sid), audio_ms / 1000.0,
+                 stop_ms, infer_ms, paste_ms, total_ms, app.c_str());
 
             s->_lastInferMs = infer_ms;
             s->_lastTotalMs = total_ms;
@@ -1110,7 +1307,6 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         });
     };
 
-    // Load model off main thread so menu bar appears instantly
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         if (!self->_engine.load(self->_cfg)) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1134,6 +1330,10 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         [_permTimer invalidate];
         _permTimer = nil;
     }
+    if (_hudTimer) {
+        [_hudTimer invalidate];
+        _hudTimer = nil;
+    }
     if (_eventTap) {
         CGEventTapEnable(_eventTap, false);
         if (_tapSource) {
@@ -1144,7 +1344,9 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         CFRelease(_eventTap);
         _eventTap = nullptr;
     }
-    _recorder.stop();
+    dispatch_sync(_audioQueue, ^{
+        (void) self->_recorder.stop(0);
+    });
     _engine.shutdown();
 }
 
@@ -1159,7 +1361,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     NSString * sym          = active ? @"waveform.circle.fill" : (ready ? @"waveform" : @"ellipsis.circle");
     NSImage * img           = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Vox"];
     if (img) {
-        [img setTemplate:!active];
+        [img setTemplate:YES];  // Pure monochrome black & white menu-bar icon
         btn.image = img;
         btn.title = @"";
     } else {
@@ -1168,52 +1370,82 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 }
 
 - (void)setupHudPanel {
-    NSRect frame = NSMakeRect(0, 0, 56, 18);
+    NSRect frame = NSMakeRect(0, 0, 88, 28);
     _hudPanel    = [[NSPanel alloc] initWithContentRect:frame
                                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                              backing:NSBackingStoreBuffered
                                                defer:NO];
-    _hudPanel.level                  = kCGStatusWindowLevel + 1;
-    _hudPanel.opaque                 = NO;
-    _hudPanel.backgroundColor        = [NSColor clearColor];
-    _hudPanel.hasShadow              = YES;
-    _hudPanel.ignoresMouseEvents     = YES;
-    _hudPanel.collectionBehavior     = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                       NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                       NSWindowCollectionBehaviorStationary;
+    _hudPanel.level              = kCGStatusWindowLevel + 1;
+    _hudPanel.opaque             = NO;
+    _hudPanel.backgroundColor    = [NSColor clearColor];
+    _hudPanel.hasShadow          = YES;
+    _hudPanel.ignoresMouseEvents = YES;
+    _hudPanel.alphaValue         = 0.0;
+    _hudPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorStationary;
 
-    NSVisualEffectView * bg = [[NSVisualEffectView alloc] initWithFrame:frame];
-    bg.material             = NSVisualEffectMaterialHUDWindow;
-    bg.blendingMode         = NSVisualEffectBlendingModeBehindWindow;
-    bg.state                = NSVisualEffectStateActive;
-    bg.wantsLayer           = YES;
-    bg.layer.cornerRadius   = 9.0;
-    bg.layer.masksToBounds  = YES;
-
-    _hudDot                      = [[NSView alloc] initWithFrame:NSMakeRect(24, 5, 8, 8)];
-    _hudDot.wantsLayer           = YES;
-    _hudDot.layer.cornerRadius   = 4.0;
-    _hudDot.layer.backgroundColor = [NSColor systemRedColor].CGColor;
-    [bg addSubview:_hudDot];
-
-    _hudPanel.contentView = bg;
+    _hudView              = [[VoxHudView alloc] initWithFrame:frame];
+    _hudPanel.contentView = _hudView;
 }
 
-- (void)showHudProcessing:(BOOL)processing {
+- (void)showHudProcessing:(BOOL)processing locked:(BOOL)locked {
+    _hudProcessing = processing;
+    _hudLocked     = locked;
+
     NSScreen * scr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
     if (scr) {
         NSRect vf = scr.visibleFrame;
-        CGFloat x = vf.origin.x + (vf.size.width - 56.0) * 0.5;
-        CGFloat y = vf.origin.y + 24.0;
+        CGFloat x = vf.origin.x + (vf.size.width - 88.0) * 0.5;
+        CGFloat y = vf.origin.y + 22.0;
         [_hudPanel setFrameOrigin:NSMakePoint(x, y)];
     }
-    _hudDot.layer.backgroundColor =
-        (processing ? [NSColor systemOrangeColor] : [NSColor systemRedColor]).CGColor;
-    [_hudPanel orderFrontRegardless];
+
+    if (!_hudPanel.isVisible) {
+        _hudPanel.alphaValue = 0.0;
+        [_hudPanel orderFrontRegardless];
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * ctx) {
+            ctx.duration       = 0.11;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            _hudPanel.animator.alphaValue = 1.0;
+        }];
+    } else {
+        _hudPanel.alphaValue = 1.0;
+    }
+
+    if (!_hudTimer) {
+        __weak VoxController * weakSelf = self;
+        _hudTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                    repeats:YES
+                                                      block:^(NSTimer * t) {
+            VoxController * s = weakSelf;
+            if (!s) {
+                [t invalidate];
+                return;
+            }
+            float lvl = s->_recorder.live_level.load(std::memory_order_relaxed);
+            [s->_hudView tickWithLevel:lvl processing:s->_hudProcessing locked:s->_hudLocked];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:_hudTimer forMode:NSRunLoopCommonModes];
+    }
 }
 
 - (void)hideHud {
-    [_hudPanel orderOut:nil];
+    if (_hudTimer) {
+        [_hudTimer invalidate];
+        _hudTimer = nil;
+    }
+    if (_hudPanel.isVisible) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * ctx) {
+            ctx.duration       = 0.09;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            _hudPanel.animator.alphaValue = 0.0;
+        } completionHandler:^{
+            if (!self->_recording && !self->_hudTimer) {
+                [self->_hudPanel orderOut:nil];
+            }
+        }];
+    }
     [self setIconActive:NO ready:(_engine.session != nullptr)];
 }
 
@@ -1223,7 +1455,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     }
     NSDictionary * opts = @{(__bridge id) kAXTrustedCheckOptionPrompt : @YES};
     if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) opts)) {
-        std::fprintf(stderr, "vox: waiting for Accessibility permission...\n");
+        vlog("waiting for Accessibility permission...");
         _permTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                      repeats:YES
                                                        block:^(NSTimer * t) {
@@ -1251,74 +1483,119 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
                                  event_tap_cb,
                                  (__bridge void *) self);
     if (!_eventTap) {
-        std::fprintf(stderr, "vox: failed to create CGEventTap (check Accessibility)\n");
+        vlog("failed to create CGEventTap (check Accessibility)");
         return;
     }
     _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _eventTap, 0);
     CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
     CGEventTapEnable(_eventTap, true);
-    std::fprintf(stderr, "vox: listening (hold Fn / double-tap Fn / Esc cancel / Opt+Shift+V paste last)\n");
+    vlog("listening (hold Fn / double-tap Fn / Esc cancel / Opt+Shift+V paste last)");
 }
 
-- (void)startRecordingLocked:(BOOL)locked {
+// Called synchronously from event_tap_cb (main thread) — must return in < 1 ms!
+- (void)beginSessionLocked:(BOOL)locked {
     if (_recording || !_engine.session) {
+        if (!_engine.session) {
+            vlog("ignored fn_down (model still loading)");
+        }
         return;
     }
     _recording  = true;
     _locked     = locked;
     _recStarted = Clock::now();
-    // Wake ANE in parallel BEFORE mic opens!
+    uint64_t sid = ++_sessionId;
+
+    // Wake ANE immediately in parallel before mic opens
     _engine.notify_recording_started();
-    [self setIconActive:YES ready:YES];
-    [self showHudProcessing:NO];
-    play_blip(true, _cfg.sounds, _cfg.sound_volume);
-    if (!_recorder.start(_cfg.mic_uid)) {
-        _recording = false;
-        _locked    = false;
-        _engine.notify_recording_cancelled();
-        [self hideHud];
-    }
-}
+    vlog("[#%llu] fn_down (locked=%d)", static_cast<unsigned long long>(sid), locked ? 1 : 0);
 
-- (void)cancelRecording {
-    if (!_recording) {
-        return;
-    }
-    _recording = false;
-    _locked    = false;
-    _engine.notify_recording_cancelled();
-    (void) _recorder.stop();
-    [self hideHud];
-}
-
-- (void)finishRecording {
-    if (!_recording) {
-        return;
-    }
-    _recording = false;
-    _locked    = false;
-    auto released_at = Clock::now();
-    play_blip(false, _cfg.sounds, _cfg.sound_volume);
-    std::vector<float> pcm = _recorder.stop();
-
-    // Silence / accidental tap check (< 120 ms or peak < -55 dBFS)
-    float peak = 0.0f;
-    for (float s : pcm) {
-        float a = std::fabs(s);
-        if (a > peak) {
-            peak = a;
+    std::string mic_uid = _cfg.mic_uid;
+    dispatch_async(_audioQueue, ^{
+        bool ok = self->_recorder.start(mic_uid, sid);
+        if (!ok) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_sessionId == sid && self->_recording) {
+                    self->_recording = false;
+                    self->_locked    = false;
+                    self->_engine.notify_recording_cancelled();
+                    [self hideHud];
+                }
+            });
         }
+    });
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_sessionId == sid && self->_recording) {
+            [self setIconActive:YES ready:YES];
+            [self showHudProcessing:NO locked:locked];
+            play_blip(true, self->_cfg.sounds, self->_cfg.sound_volume);
+        }
+    });
+}
+
+// Called synchronously from event_tap_cb (main thread) — must return in < 1 ms!
+- (void)endSessionCommit:(BOOL)commit reason:(const char *)reason {
+    if (!_recording) {
+        return;
     }
-    if (pcm.size() < 1920 || peak < 0.0018f) {
+    _recording = false;
+    _locked    = false;
+
+    uint64_t sid     = _sessionId;
+    auto released_at = Clock::now();
+    auto held_ms     = std::chrono::duration_cast<std::chrono::milliseconds>(released_at - _recStarted).count();
+    vlog("[#%llu] %s (%s, held=%lldms)", static_cast<unsigned long long>(sid),
+         commit ? "commit" : "cancel", reason, static_cast<long long>(held_ms));
+
+    NSRunningApplication * front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    NSString * ns_app            = front.localizedName ?: front.bundleIdentifier;
+    std::string app_name         = ns_app ? [ns_app UTF8String] : "";
+
+    if (!commit) {
         _engine.notify_recording_cancelled();
-        [self hideHud];
+        dispatch_async(_audioQueue, ^{
+            (void) self->_recorder.stop(sid);
+        });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_recording) {
+                [self hideHud];
+            }
+        });
         return;
     }
 
-    [self showHudProcessing:YES];
-    NSRunningApplication * front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-    std::string app_name         = front.localizedName ? [front.localizedName UTF8String] : "";
-    _engine.enqueue(DictationJob{std::move(pcm), released_at, std::move(app_name)});
+    dispatch_async(dispatch_get_main_queue(), ^{
+        play_blip(false, self->_cfg.sounds, self->_cfg.sound_volume);
+        if (!self->_recording) {
+            [self showHudProcessing:YES locked:NO];
+        }
+    });
+
+    dispatch_async(_audioQueue, ^{
+        int stop_ms            = 0;
+        std::vector<float> pcm = self->_recorder.stop(sid, &stop_ms);
+
+        float peak = 0.0f;
+        for (float s : pcm) {
+            float a = std::fabs(s);
+            if (a > peak) {
+                peak = a;
+            }
+        }
+        // Only drop true silence / empty buffers (< 50 ms or peak < -66 dBFS)
+        if (pcm.size() < 800 || peak < 0.0005f) {
+            vlog("[#%llu] drop (samples=%zu peak=%.5f stop=%dms)",
+                 static_cast<unsigned long long>(sid), pcm.size(), peak, stop_ms);
+            self->_engine.notify_recording_cancelled();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!self->_recording) {
+                    [self hideHud];
+                }
+            });
+            return;
+        }
+        self->_engine.enqueue(DictationJob{sid, std::move(pcm), released_at, app_name, stop_ms});
+    });
 }
 
 - (void)pasteLast {
@@ -1480,7 +1757,7 @@ int main(int argc, const char ** argv) {
             return 1;
         }
         for (int i = 1; i <= 3; ++i) {
-            int ms = 0;
+            int ms          = 0;
             std::string raw = engine.run_once(pcm, cfg, ms);
             std::string out = postprocess_text(raw, cfg);
             std::printf("run %d: infer=%d ms | raw=\"%s\" | final=\"%s\"\n", i, ms, raw.c_str(), out.c_str());
