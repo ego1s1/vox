@@ -12,7 +12,7 @@
 
 Most Mac dictation apps either send your voice to a server or pause noticeably after you stop talking. `vox` runs completely on your Mac and pastes your words almost the moment you release the key.
 
-- **Pastes right away.** On an Apple Silicon Mac, typical speech turns into text in 22 milliseconds and pastes in 37 milliseconds total (faster than a human blink).
+- **Pastes right away.** On an Apple Silicon Mac, typical speech turns into text in 24 milliseconds and pastes in 39 milliseconds total (faster than a human blink).
 - **Private and offline.** Audio never leaves your Mac. Your dictation history is saved locally in a private file that only your user account can read.
 - **Stays out of your way.** There is no settings window or dashboard. `vox` lives in your menu bar using 0% CPU while idle and shows a small black-and-white waveform pill only while you talk.
 - **Smart clipboard handling.** Inside a text box, `vox` pastes the text and restores whatever was on your clipboard before. Outside a text box, it copies the transcript to your clipboard and flashes a quick checkmark instead of playing an error beep.
@@ -40,19 +40,18 @@ The installer downloads `Vox.app` (`3.5 MB`) into `~/Applications/Vox.app`, pull
 
 ## Benchmarks
 
-Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabulary enabled. The numbers compare three setups on the same machine: stock [Hex](https://github.com/anomalyco/hex) using GPU transcription, Hex pointed at a tuned local Apple Neural Engine server, and `vox` running everything in one app.
+Measured on an Apple M4 Pro Mac across 429 real head-to-head dictations (319 with stock [Hex](https://github.com/anomalyco/hex) and 110 with `vox`, with custom vocabulary and live transcript enabled).
 
 ![vox benchmarks](assets/benchmarks.png)
 
 ### Live dictations (key release to paste)
 
-| Workload | Stock Hex (Metal) `n=319` | Hex + Patched ANE `n=30` | `vox` `n=35` | vs Stock Hex |
+| Workload | Stock Hex (Metal) `n=319` | Hex + Patched ANE `n=30` | `vox` `n=110` | vs Stock Hex |
 | --- | ---: | ---: | ---: | ---: |
-| All clips, speech-to-text median (p90) | 114 ms (227 ms) | 54 ms (120 ms) | **22 ms (29 ms)** | **5.2x faster** |
-| All clips, total release to paste (p90) | 141 ms (322 ms) | 72 ms (138 ms) | **37 ms (73 ms)** | **3.8x faster** |
-| Short clips (up to 4.4 s), infer / total | 96 ms / 118 ms | 33 ms / 53 ms | **22 ms / 36 ms** | **4.4x / 3.3x faster** |
-| Medium clips (4.4 to 11.1 s), infer / total | 143 ms / 165 ms | 77 ms / 94 ms | **30 to 52 ms / 56 to 73 ms** | **~3.5x faster** |
-| Fastest recorded live clip, infer / total | 37 ms / 58 ms | 19 ms / 32 ms | **12 ms / 23 ms** | **3.1x faster** |
+| All clips, speech-to-text median (p90) | 114 ms (260 ms) | 54 ms (120 ms) | **24 ms (59 ms)** | **4.8x faster** |
+| All clips, total release to paste (p90) | 141 ms (322 ms) | 72 ms (138 ms) | **39 ms (91 ms)** | **3.6x faster** |
+| Short clips (up to 4.4 s), infer / total | 96 ms / 118 ms | 33 ms / 53 ms | **21 ms / 36 ms** | **4.6x / 3.3x faster** |
+| Fastest recorded live clip, infer / total | 37 ms / 58 ms | 19 ms / 32 ms | **0 ms (reused) / 23 ms** | **2.5x faster** |
 
 ### Offline benchmarks and footprint
 
