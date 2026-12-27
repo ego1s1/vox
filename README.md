@@ -78,16 +78,28 @@ Measured on an Apple M4 Pro Mac across 433 real dictations with custom vocabular
 - History: `~/.local/share/vox/history.ndjson` (owner-only mode `0600`, appended after paste)
 - Logs: `~/Library/Logs/vox.log` (line-buffered per-dictation timing)
 
-## Build and install
+## Install
 
-Requires an Apple Silicon Mac on macOS 14 or newer, Xcode Command Line Tools (`clang++`, `swift`), and the static libraries built from [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`libtranscribe.a`, `libggml.a`, `libggml-cpu.a`, `libggml-base.a`, `libggml-metal.a`) placed in `lib/`.
+Requires an Apple Silicon Mac on macOS 14 or newer.
+
+### Quick install (prebuilt app + models)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vee1e/vox/main/scripts/install.sh | bash
+```
+
+This installs `~/Applications/Vox.app`, downloads the Parakeet model ([`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf), 698 MB) and pre-compiled Apple Neural Engine buckets ([`veele/parakeet-unified-en-0.6b-ane`](https://huggingface.co/veele/parakeet-unified-en-0.6b-ane), 1.0 GB) from Hugging Face into `~/.local/share/vox/models/`, writes a default `~/.config/vox/config.json`, and registers a login LaunchAgent. Grant Microphone and Accessibility permissions once when System Settings opens.
+
+### Build from source
+
+Requires Xcode Command Line Tools (`clang++`, `swift`) and `cmake`.
 
 ```bash
 git clone https://github.com/vee1e/vox.git
 cd vox
-make
+make deps     # clones vee1e/transcribe.cpp (vox-ane) and builds lib/*.a
+make          # builds ~/Applications/Vox.app and ~/.local/bin/vox
+make models   # downloads the GGUF and ANE bundles from Hugging Face
 ```
 
-`make` generates the monochrome `AppIcon.icns`, builds `~/Applications/Vox.app`, and symlinks `~/.local/bin/vox`. Grant Microphone and Accessibility permissions once on first launch.
-
-For automatic startup at login, add a LaunchAgent plist at `~/Library/LaunchAgents/com.local.vox.plist` pointing to `~/Applications/Vox.app/Contents/MacOS/vox` with `RunAtLoad = true`, `KeepAlive = true`, and `ProcessType = Interactive`.
+To rebuild the CoreML ANE buckets yourself from the GGUF instead of downloading them, run `scripts/build_parakeet_ane.py` from [`vee1e/transcribe.cpp`](https://github.com/vee1e/transcribe.cpp/tree/vox-ane).
