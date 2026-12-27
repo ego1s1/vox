@@ -519,9 +519,9 @@ struct VoxEngine {
     Config     cfg;
 
     std::function<void(uint64_t sid,
-                       const std::string & raw,
-                       const std::string & text,
-                       const std::string & app,
+                       std::string raw,
+                       std::string text,
+                       std::string app,
                        int audio_ms,
                        int stop_ms,
                        int infer_ms,
@@ -689,7 +689,7 @@ struct VoxEngine {
                                                 Clock::now() - last_run)
                                                 .count()
                                           : 999999;
-                    if (held_ms > 25000) {
+                    if (held_ms > 12000) {
                         recording_active = false;
                         continue;
                     }
@@ -725,7 +725,7 @@ struct VoxEngine {
                 std::string raw   = run_once(std::move(job.pcm), c, infer_ms);
                 std::string final = postprocess_text(raw, c);
                 if (on_result) {
-                    on_result(job.session_id, raw, final, job.front_app,
+                    on_result(job.session_id, std::move(raw), std::move(final), std::move(job.front_app),
                               audio_ms, job.stop_ms, infer_ms, job.released_at);
                 }
             }
@@ -885,22 +885,137 @@ struct AudioRecorder {
 };
 
 // ============================================================================
-// Instant Synthetic Cmd+V Paste (clean private event source + 350ms restore)
+// Safe UTF-8 Helper + Focused Input Detection + Instant Paste / Clipboard Fallback
 // ============================================================================
 
-void paste_text_now(const std::string & text) {
-    if (text.empty()) {
+NSString * to_ns(const std::string & s) {
+    if (s.empty()) {
+        return @"";
+    }
+    NSString * ns = [[NSString alloc] initWithBytes:s.data()
+                                             length:s.size()
+                                           encoding:NSUTF8StringEncoding];
+    return ns ?: @"";
+}
+
+enum class InputTarget {
+    NativeEditable,
+    MaybeEditable,
+    NotEditable,
+};
+
+const char * input_target_name(InputTarget t) {
+    switch (t) {
+        case InputTarget::NativeEditable: return "editable";
+        case InputTarget::MaybeEditable:  return "maybe+clip";
+        case InputTarget::NotEditable:    return "clip_only";
+    }
+}
+
+InputTarget detect_focused_target(std::string * app_name_out) {
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) {
+        return InputTarget::MaybeEditable;
+    }
+
+    if (app_name_out && app_name_out->empty()) {
+        CFTypeRef app_ref = nullptr;
+        if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &app_ref) == kAXErrorSuccess &&
+            app_ref) {
+            pid_t pid = 0;
+            if (AXUIElementGetPid(static_cast<AXUIElementRef>(app_ref), &pid) == kAXErrorSuccess && pid > 0) {
+                NSRunningApplication * ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                NSString * nm             = ra.localizedName ?: ra.bundleIdentifier;
+                if (nm) {
+                    *app_name_out = [nm UTF8String];
+                }
+            }
+            CFRelease(app_ref);
+        }
+    }
+
+    CFTypeRef focused_ref = nullptr;
+    AXError err           = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused_ref);
+    CFRelease(sys);
+    if (err != kAXErrorSuccess || !focused_ref) {
+        return InputTarget::MaybeEditable;
+    }
+
+    AXUIElementRef elem = static_cast<AXUIElementRef>(focused_ref);
+    InputTarget result  = InputTarget::MaybeEditable;
+
+    Boolean val_settable = false;
+    Boolean sel_settable = false;
+    bool is_settable =
+        (AXUIElementIsAttributeSettable(elem, kAXValueAttribute, &val_settable) == kAXErrorSuccess && val_settable) ||
+        (AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute, &sel_settable) == kAXErrorSuccess &&
+         sel_settable);
+
+    CFTypeRef role_ref = nullptr;
+    NSString * role    = nil;
+    if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &role_ref) == kAXErrorSuccess && role_ref) {
+        if (CFGetTypeID(role_ref) == CFStringGetTypeID()) {
+            role = (__bridge NSString *) role_ref;
+        }
+    }
+
+    if (is_settable ||
+        [role isEqualToString:@"AXTextField"] ||
+        [role isEqualToString:@"AXTextArea"] ||
+        [role isEqualToString:@"AXComboBox"] ||
+        [role isEqualToString:@"AXSearchField"]) {
+        result = InputTarget::NativeEditable;
+    } else if ([role isEqualToString:@"AXButton"] ||
+               [role isEqualToString:@"AXCheckBox"] ||
+               [role isEqualToString:@"AXRadioButton"] ||
+               [role isEqualToString:@"AXImage"] ||
+               [role isEqualToString:@"AXStaticText"] ||
+               [role isEqualToString:@"AXList"] ||
+               [role isEqualToString:@"AXOutline"] ||
+               [role isEqualToString:@"AXTable"] ||
+               [role isEqualToString:@"AXRow"] ||
+               [role isEqualToString:@"AXCell"] ||
+               [role isEqualToString:@"AXBrowser"] ||
+               [role isEqualToString:@"AXIcon"] ||
+               [role isEqualToString:@"AXMenu"] ||
+               [role isEqualToString:@"AXMenuItem"] ||
+               [role isEqualToString:@"AXToolbar"] ||
+               [role isEqualToString:@"AXSlider"] ||
+               [role isEqualToString:@"AXTabGroup"] ||
+               [role isEqualToString:@"AXFinderDesktop"] ||
+               [role isEqualToString:@"AXSplitGroup"]) {
+        result = InputTarget::NotEditable;
+    } else {
+        result = InputTarget::MaybeEditable;
+    }
+
+    if (role_ref) {
+        CFRelease(role_ref);
+    }
+    CFRelease(focused_ref);
+    return result;
+}
+
+void deliver_text_now(NSString * ns_text, InputTarget target) {
+    if (!ns_text || ns_text.length == 0) {
         return;
     }
     NSPasteboard * pb   = [NSPasteboard generalPasteboard];
-    NSString * prev_str = [pb stringForType:NSPasteboardTypeString];
-    NSString * ns_text  = [NSString stringWithUTF8String:text.c_str()];
+    NSString * prev_str = (target == InputTarget::NativeEditable)
+                              ? [pb stringForType:NSPasteboardTypeString]
+                              : nil;
 
     [pb clearContents];
     [pb setString:ns_text forType:NSPasteboardTypeString];
-    [pb setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
-    [pb setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
+    if (target == InputTarget::NativeEditable) {
+        [pb setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+        [pb setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
+    }
     NSInteger our_change = [pb changeCount];
+
+    if (target == InputTarget::NotEditable) {
+        return;  // Leave text on clipboard without causing a macOS Cmd+V beep
+    }
 
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef down      = CGEventCreateKeyboardEvent(src, 9, true);   // 'v'
@@ -1265,13 +1380,17 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 
     __weak VoxController * weakSelf = self;
     _engine.on_result = [weakSelf](uint64_t sid,
-                                   const std::string & raw,
-                                   const std::string & text,
-                                   const std::string & app,
+                                   std::string raw,
+                                   std::string text,
+                                   std::string app,
                                    int audio_ms,
                                    int stop_ms,
                                    int infer_ms,
                                    Clock::time_point released_at) {
+        // Convert to ARC-retained NSStrings BEFORE crossing threads — zero C++ reference UAF!
+        NSString * nsRaw  = to_ns(raw);
+        NSString * nsText = to_ns(text);
+        NSString * nsApp  = to_ns(app);
         dispatch_async(dispatch_get_main_queue(), ^{
             VoxController * s = weakSelf;
             if (!s) {
@@ -1280,30 +1399,36 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
             if (!s->_recording) {
                 [s hideHud];
             }
-            if (text.empty()) {
+            if (nsText.length == 0) {
                 vlog("[#%llu] empty transcript (audio=%.2fs infer=%dms)",
                      static_cast<unsigned long long>(sid), audio_ms / 1000.0, infer_ms);
                 return;
             }
+            std::string app_str = nsApp.length ? [nsApp UTF8String] : "";
+            InputTarget target  = detect_focused_target(&app_str);
+
             auto p0 = Clock::now();
-            paste_text_now(text);
+            deliver_text_now(nsText, target);
             int paste_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - p0).count());
             int total_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - released_at).count());
 
-            vlog("[#%llu] done audio=%.2fs stop=%dms infer=%dms paste=%dms total=%dms app=\"%s\"",
+            std::string raw_str  = [nsRaw UTF8String];
+            std::string text_str = [nsText UTF8String];
+            vlog("[#%llu] done audio=%.2fs stop=%dms infer=%dms paste=%dms total=%dms target=%s app=\"%s\"",
                  static_cast<unsigned long long>(sid), audio_ms / 1000.0,
-                 stop_ms, infer_ms, paste_ms, total_ms, app.c_str());
+                 stop_ms, infer_ms, paste_ms, total_ms, input_target_name(target), app_str.c_str());
 
             s->_lastInferMs = infer_ms;
             s->_lastTotalMs = total_ms;
-            s->_recent.insert(s->_recent.begin(), text);
+            s->_recent.insert(s->_recent.begin(), text_str);
             if (s->_recent.size() > 8) {
                 s->_recent.resize(8);
             }
             [s rebuildMenu];
-            append_history_async(app, raw, text, audio_ms, infer_ms, total_ms);
+            append_history_async(std::move(app_str), std::move(raw_str), std::move(text_str),
+                                 audio_ms, infer_ms, total_ms);
         });
     };
 
@@ -1602,7 +1727,8 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     if (_recent.empty()) {
         return;
     }
-    paste_text_now(_recent.front());
+    InputTarget target = detect_focused_target(nullptr);
+    deliver_text_now(to_ns(_recent.front()), target);
 }
 
 - (void)copyHistoryItem:(NSMenuItem *)sender {
@@ -1610,7 +1736,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     if (idx >= 0 && static_cast<size_t>(idx) < _recent.size()) {
         NSPasteboard * pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
-        [pb setString:[NSString stringWithUTF8String:_recent[idx].c_str()] forType:NSPasteboardTypeString];
+        [pb setString:to_ns(_recent[idx]) forType:NSPasteboardTypeString];
     }
 }
 
@@ -1684,11 +1810,12 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     if (!_recent.empty()) {
         size_t n = std::min<size_t>(5, _recent.size());
         for (size_t i = 0; i < n; ++i) {
-            std::string label = _recent[i];
-            if (label.size() > 54) {
-                label = label.substr(0, 54) + "…";
+            NSString * title = to_ns(_recent[i]);
+            if (title.length > 54) {
+                NSRange r = [title rangeOfComposedCharacterSequenceAtIndex:54];
+                title     = [[title substringToIndex:r.location] stringByAppendingString:@"…"];
             }
-            NSMenuItem * it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:label.c_str()]
+            NSMenuItem * it = [[NSMenuItem alloc] initWithTitle:title
                                                          action:@selector(copyHistoryItem:)
                                                   keyEquivalent:@""];
             it.target = self;
