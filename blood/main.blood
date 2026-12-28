@@ -1,0 +1,171 @@
+// Blood entry for the Vox shim probe package. `main` ONLY calls the shim
+// (full app logic lands in later PRs stacked by the parent).
+//
+// Layout note: TapEvent / HudSnap mirror vox_shim.h by hand. Sizes are
+// asserted in main_tests.blood. Keep the two in lockstep.
+namespace vox
+
+@repr(C) @derive(Copy)
+pub struct TapEvent {
+    pub typ: u32,
+    pub keycode: i64,
+    pub flags: u64,
+    pub tagged: u8,
+    pub _pad: [u8; 7],
+}
+
+@repr(C) @derive(Copy)
+pub struct HudSnap {
+    pub mode: u32,
+    pub bands: [f32; 9],
+    pub level: f32,
+    pub locked: bool,
+    pub _pad0: [u8; 3],
+    // Fixed transcript buffer instead of a CStr handle: `mut` struct params
+    // cannot carry CStr (Blood forbids C overwriting opaque handles), so the
+    // transcript crosses as inline bytes the shim reads up to the first NUL.
+    pub text: [u8; 8],
+}
+
+pub const SYNTHETIC_TAG: i64 = 1448040497
+
+extern service VoxSys {
+    fn vox_app_run(state: u64) -> i32 = "vox_app_run"
+    fn vox_tap_install(state: u64) -> bool = "vox_tap_install"
+    fn vox_is_synthetic(ud: i64) -> bool = "vox_is_synthetic"
+    fn vox_audio_start(sid: u32, mic_uid: std.ffi.CStr) -> bool = "vox_audio_start"
+    fn vox_audio_pcm_len() -> u64 = "vox_audio_pcm_len"
+    fn vox_audio_pcm_copy(mut out: [f32], cap: u64) -> u64 = "vox_audio_pcm_copy"
+    fn vox_audio_levels(mut bands: [f32], mut level: f32) -> () = "vox_audio_levels"
+    fn vox_audio_stop(sid: u32) -> u64 = "vox_audio_stop"
+    fn vox_audio_snapshot(sid: u32, last_snap: u64, min_delta: u64, mut out: [f32], cap: u64, mut voice: u64, mut len: u64) -> bool = "vox_audio_snapshot"
+    fn vox_audio_last_voice() -> u64 = "vox_audio_last_voice"
+    fn vox_audio_probe(mic_uid: std.ffi.CStr, sid: u32, wait_ms: u64, mut len_out: u64) -> i32 = "vox_audio_probe"
+    fn vox_detect_target(mut buf: [u8], cap: u64) -> i32 = "vox_detect_target"
+    fn vox_deliver_text(text: std.ffi.CStr, target: i32) -> bool = "vox_deliver_text"
+    fn vox_play_blip(start_sound: bool, enabled: bool, volume: f32) -> () = "vox_play_blip"
+    fn vox_prewarm_ane(session_raw: u64, long_bucket: bool) -> bool = "vox_prewarm_ane"
+    fn vox_hud_show(state: u64) -> () = "vox_hud_show"
+    fn vox_hud_tick_once(state: u64) -> bool = "vox_hud_tick_once"
+    fn vox_hud_hide() -> () = "vox_hud_hide"
+    fn vox_hud_visible() -> bool = "vox_hud_visible"
+}
+
+// Probe stubs. Real sequencing (Fn chords, lock timing, dictation session
+// state machine) lands in later PRs; these keep the shim linkable and let
+// the probe binary exercise the tap install + audio paths headlessly.
+@export("vox_tap_event")
+pub fn on_tap_event(mut ev: TapEvent) -> i32 {
+    if ev.tagged == 1 {
+        return 0
+    }
+    // Probe: Opt+Shift+V (keycode 9, Alt+Shift, no Cmd/Ctrl) -> paste-last.
+    // CGEventFlagMask values: Shift=0x20000, Control=0x40000, Alternate=0x80000, Command=0x100000.
+    if ev.typ == 10 && ev.keycode == 9 {
+        let alt = (ev.flags & 524288) != 0
+        let shift = (ev.flags & 131072) != 0
+        let cmd = (ev.flags & 1048576) != 0
+        let ctrl = (ev.flags & 262144) != 0
+        if alt && shift && !cmd && !ctrl {
+            return 2
+        }
+    }
+    0
+}
+
+@export("vox_on_begin")
+pub fn on_begin(state: u64, locked: i32) -> i32 {
+    let _ = state
+    let _ = locked
+    0
+}
+
+@export("vox_on_end")
+pub fn on_end(state: u64, commit: i32, reason: std.ffi.CStr) -> i32 {
+    let _ = state
+    let _ = commit
+    let _ = reason
+    0
+}
+
+@export("vox_on_paste_last")
+pub fn on_paste_last(state: u64) -> i32 {
+    let _ = state
+    0
+}
+
+@export("vox_on_live")
+pub fn on_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 {
+    let _ = state
+    let _ = level
+    let _ = bands
+    0
+}
+
+@export("vox_hud_tick")
+pub fn on_hud_tick(state: u64, mut snap: HudSnap) -> i32 {
+    let _ = state
+    // Probe: show a recording pill while ticking. Bands/level are filled by
+    // the next PR's audio poll; mode flips to recording so the panel is
+    // visible in the GUI probe.
+    snap.mode = 1
+    snap.level = 0.25
+    snap.locked = false
+    0
+}
+
+pub fn run_probe() -> u8 needs { VoxSys, std.sys.Stdio, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let uid = std.ffi.CStr.from_str("BuiltInMicrophoneDevice")?
+
+    let tap_ok = VoxSys.vox_tap_install(0)
+    let probe_len: u64 = 0
+    let audio_code = VoxSys.vox_audio_probe(uid, 1, 3000, mut probe_len)
+    let audio_ok = audio_code == 1
+    let pcm0 = probe_len
+    let stopped = probe_len
+    let prewarm = VoxSys.vox_prewarm_ane(0, false)
+    let synth = VoxSys.vox_is_synthetic(SYNTHETIC_TAG)
+    // Len 0 / cap 0 still yields the target enum without writing a buffer;
+    // app name is only needed for the log line, so read the length back
+    // via a second call with a real buffer when we want it. Simpler: use a
+    // zeroed slice view of a fixed array.
+    let buf: Vec<u8> = Vec.zeroed_u8(256)
+    let target = VoxSys.vox_detect_target(mut buf, 256)
+    let app_name = ""
+    let end: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= buf.len() {
+            break i
+        } else if buf[i] == 0 {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    if end > 0 {
+        let bytes: Vec<u8> = buf.clone()
+        app_name = std.bytes.to_str(bytes.view_of()[0..end])?
+    }
+    std.sys.Stdio.write_out("probe tap=$tap_ok audio=$audio_ok audio_code=$audio_code pcm0=$pcm0 stopped=$stopped prewarm_ane=$prewarm synthetic=$synth target=$target app=$app_name\n")?
+    // Probe contract: always rc0 after reporting; the bools in the log line
+    // are the result (tap needs Accessibility trust, audio may be BLOCKED-mic).
+    let _ = tap_ok
+    let _ = audio_ok
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { VoxSys } {
+        provide { std.mem.Arena } {
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "--shim-probe" {
+                return try { run_probe()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
+            // GUI path: hand control to the shim (accessory app + [app run]).
+            // Stays alive until quit — the decisive shim-only difference from
+            // upstream, which self-terminates when the model load fails.
+            let rc = VoxSys.vox_app_run(0)
+            if rc == 0 { 0 } else { 1 }
+        }
+    }
+}

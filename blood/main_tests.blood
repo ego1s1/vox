@@ -1,0 +1,37 @@
+namespace vox
+
+test "TapEvent repr(C) layout" {
+    assert std.mem.size_of<TapEvent>() == 32
+    assert std.mem.align_of<TapEvent>() == 8
+    let ev = TapEvent { typ: 10, keycode: 63, flags: 0, tagged: 0, _pad: [0; 7] }
+    assert ev.typ == 10
+    assert ev.keycode == 63
+    assert ev.tagged == 0
+    ev.keycode = 9
+    assert ev.keycode == 9
+}
+
+test "HudSnap repr(C) layout" {
+    assert std.mem.size_of<HudSnap>() == 56
+    assert std.mem.align_of<HudSnap>() == 4
+    let snap = HudSnap { mode: 1, bands: [0.0; 9], level: 0.5, locked: true, _pad0: [0; 3], text: [0; 8] }
+    assert snap.mode == 1
+    assert snap.level == 0.5
+    assert snap.locked == true
+}
+
+test "synthetic tag value" {
+    assert SYNTHETIC_TAG == 1448040497
+}
+
+test "on_tap_event probe policy" {
+    // Opt+Shift+V -> 2 (paste-last + swallow)
+    let ev1 = TapEvent { typ: 10, keycode: 9, flags: 655360, tagged: 0, _pad: [0; 7] }
+    assert on_tap_event(mut ev1) == 2
+    // Plain V -> 0 (pass through)
+    let ev2 = TapEvent { typ: 10, keycode: 9, flags: 0, tagged: 0, _pad: [0; 7] }
+    assert on_tap_event(mut ev2) == 0
+    // Tagged synthetic -> 0 (never react)
+    let ev3 = TapEvent { typ: 10, keycode: 9, flags: 655360, tagged: 1, _pad: [0; 7] }
+    assert on_tap_event(mut ev3) == 0
+}

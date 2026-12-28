@@ -1,0 +1,15 @@
+Package {
+    name: "vox"
+    version: "0.1.0"
+    entry: "vox.main"
+    ffi: Ffi {
+        symbols: ["vox_*", "transcribe_parakeet_prewarm_ane"]
+        macos: Link {
+            c_sources: ["shim/vox_shim.mm"]
+            include_dirs: ["shim", "include"]
+            c_flags: ["-fobjc-arc"]
+            libs: ["c++"]
+            frameworks: ["Accelerate", "AppKit", "AudioToolbox", "AVFoundation", "CoreAudio", "CoreGraphics", "CoreML", "CoreText", "Foundation", "Metal", "MetalKit", "QuartzCore"]
+        }
+    }
+}
