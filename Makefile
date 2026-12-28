@@ -73,7 +73,7 @@ models:
 	else \
 		echo "GGUF already present: $(MODELS_DIR)/parakeet-unified-en-0.6b-Q8_0.gguf"; \
 	fi
-	@if [ ! -d "$(MODELS_DIR)/parakeet-unified-en-0.6b.ane/T60.mlmodelc" ]; then \
+	@if [ ! -f "$(MODELS_DIR)/parakeet-unified-en-0.6b.ane/T60.mlmodelc/weights/weight.bin" ] || [ ! -f "$(MODELS_DIR)/parakeet-unified-en-0.6b.ane/T144.mlmodelc/weights/weight.bin" ]; then \
 		echo "Downloading parakeet-unified-en-0.6b.ane.tar.gz (1.0 GB)..."; \
 		curl -fL --progress-bar "$(ANE_URL)" | tar -xz -C "$(MODELS_DIR)"; \
 	else \

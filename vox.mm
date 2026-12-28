@@ -2230,6 +2230,11 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
            selector:@selector(handleSystemWake:)
                name:NSWorkspaceDidWakeNotification
              object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserver:self
+           selector:@selector(handleActiveSpaceChange:)
+               name:NSWorkspaceActiveSpaceDidChangeNotification
+             object:nil];
 }
 
 - (void)handleSystemWake:(NSNotification *)note {
@@ -2244,8 +2249,17 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     }
 }
 
+- (void)handleActiveSpaceChange:(NSNotification *)note {
+    (void) note;
+    if (_hudMode != HudMode::Hidden && _hudPanel && !_hudPanel.onActiveSpace) {
+        [self presentHudPanelOnActiveSpace];
+        [self ensureHudTimerRunning];
+    }
+}
+
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void) note;
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     if (_permTimer) {
         [_permTimer invalidate];
         _permTimer = nil;
@@ -2292,33 +2306,65 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     }
 }
 
-- (void)setupHudPanel {
-    NSRect frame = NSMakeRect(0, 0, kPanelW, kPanelH);
-    _hudPanel    = [[NSPanel alloc] initWithContentRect:frame
-                                           styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                             backing:NSBackingStoreBuffered
-                                               defer:NO];
-    _hudPanel.level              = kCGStatusWindowLevel + 1;
-    _hudPanel.opaque             = NO;
-    _hudPanel.backgroundColor    = [NSColor clearColor];
-    _hudPanel.hasShadow          = NO;  // custom monochrome shadow rendered inside VoxHudView
-    _hudPanel.ignoresMouseEvents = YES;
-    _hudPanel.alphaValue         = 1.0;
-    _hudPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                   NSWindowCollectionBehaviorStationary;
+- (NSPanel *)createHudPanelWithFrame:(NSRect)frame {
+    NSPanel * panel = [[NSPanel alloc] initWithContentRect:frame
+                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                   backing:NSBackingStoreBuffered
+                                                     defer:NO];
+    panel.opaque                       = NO;
+    panel.backgroundColor              = [NSColor clearColor];
+    panel.hasShadow                    = NO;  // custom monochrome shadow rendered inside VoxHudView
+    panel.ignoresMouseEvents           = YES;
+    panel.alphaValue                   = 1.0;
+    panel.hidesOnDeactivate            = NO;
+    panel.floatingPanel                = YES;
+    panel.level                        = NSScreenSaverWindowLevel;
+    panel.worksWhenModal               = YES;
+    panel.becomesKeyOnlyIfNeeded       = YES;
+    panel.canBecomeVisibleWithoutLogin = YES;
+    panel.releasedWhenClosed           = NO;
+    panel.collectionBehavior           = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                         NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                         NSWindowCollectionBehaviorStationary |
+                                         NSWindowCollectionBehaviorIgnoresCycle |
+                                         NSWindowCollectionBehaviorCanJoinAllApplications;
+    return panel;
+}
 
+- (void)setupHudPanel {
+    NSRect frame          = NSMakeRect(0, 0, kPanelW, kPanelH);
     _hudView              = [[VoxHudView alloc] initWithFrame:frame];
+    _hudPanel             = [self createHudPanelWithFrame:frame];
     _hudPanel.contentView = _hudView;
     _hudMode              = HudMode::Hidden;
     _hudLastTs            = 0.0;
+}
+
+- (void)recreateHudPanel {
+    if (_hudLink) {
+        [_hudLink invalidate];
+        _hudLink   = nil;
+        _hudLastTs = 0.0;
+    }
+    NSRect frame = _hudPanel ? _hudPanel.frame : NSMakeRect(0, 0, kPanelW, kPanelH);
+    if (_hudPanel) {
+        _hudPanel.contentView = nil;
+        [_hudPanel orderOut:nil];
+        [_hudPanel close];
+        _hudPanel = nil;
+    }
+    _hudView.frame        = NSMakeRect(0, 0, kPanelW, kPanelH);
+    _hudPanel             = [self createHudPanelWithFrame:frame];
+    _hudPanel.contentView = _hudView;
 }
 
 - (void)positionHudOnActiveScreen {
     NSPoint mouse  = [NSEvent mouseLocation];
     NSScreen * scr = nil;
     for (NSScreen * s in [NSScreen screens]) {
-        if (NSPointInRect(mouse, s.frame)) {
+        NSRect f = s.frame;
+        if (mouse.x >= f.origin.x && mouse.x <= NSMaxX(f) &&
+            mouse.y >= f.origin.y && mouse.y <= NSMaxY(f)) {
             scr = s;
             break;
         }
@@ -2331,6 +2377,20 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         CGFloat x = vf.origin.x + (vf.size.width - kPanelW) * 0.5;
         CGFloat y = vf.origin.y + 8.0;
         [_hudPanel setFrameOrigin:NSMakePoint(x, y)];
+    }
+}
+
+- (void)presentHudPanelOnActiveSpace {
+    [self positionHudOnActiveScreen];
+    if (!_hudPanel || !_hudPanel.onActiveSpace) {
+        [self recreateHudPanel];
+        [self positionHudOnActiveScreen];
+    }
+    [_hudPanel orderFrontRegardless];
+    if (!_hudPanel.onActiveSpace) {
+        [self recreateHudPanel];
+        [self positionHudOnActiveScreen];
+        [_hudPanel orderFrontRegardless];
     }
 }
 
@@ -2369,7 +2429,6 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 - (void)showHudProcessing:(BOOL)processing locked:(BOOL)locked {
     _hudLocked = locked;
     ++_copiedToken;
-    [self positionHudOnActiveScreen];
 
     if (!processing) {
         _hudMode = HudMode::Recording;
@@ -2378,7 +2437,7 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         _hudMode = HudMode::Processing;
     }
 
-    [_hudPanel orderFrontRegardless];
+    [self presentHudPanelOnActiveSpace];
     [self ensureHudTimerRunning];
 }
 
@@ -2386,9 +2445,8 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
     _hudLocked   = NO;
     _hudMode     = HudMode::Copied;
     uint64_t tok = ++_copiedToken;
-    [self positionHudOnActiveScreen];
     [_hudView beginCopied];
-    [_hudPanel orderFrontRegardless];
+    [self presentHudPanelOnActiveSpace];
     [self ensureHudTimerRunning];
     [self setIconActive:NO ready:(_engine.session != nullptr)];
 
