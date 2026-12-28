@@ -1,0 +1,113 @@
+namespace vox.text_tests
+
+fn mk_cfg(move reps: Vec<(str, str)>, min_punct: bool, fillers: bool, lower: bool) -> vox.config.Config {
+    vox.config.Config {
+        model_path: "",
+        ane_dir: "",
+        mic_uid: "",
+        minimal_punctuation: min_punct,
+        lowercase: lower,
+        clean_fillers: fillers,
+        sounds: true,
+        sound_volume: 0.35,
+        double_tap_lock: true,
+        live_transcript: true,
+        show_menu_bar: false,
+        vocabulary: [],
+        replacements: reps,
+    }
+}
+
+fn defcfg() -> vox.config.Config {
+    mk_cfg([], true, true, true)
+}
+
+test "replacements word boundaries" {
+    let reps: Vec<(str, str)> = [("cat", "dog")]
+    assert vox.text.apply_replacements("cat sat", reps.clone()) == "dog sat"
+    assert vox.text.apply_replacements("concatenate", reps.clone()) == "concatenate"
+    assert vox.text.apply_replacements("cats", reps.clone()) == "cats"
+    assert vox.text.apply_replacements("my_cat", reps.clone()) == "my_cat"
+    assert vox.text.apply_replacements("cat2", reps.clone()) == "cat2"
+    assert vox.text.apply_replacements("cat, sat", reps.clone()) == "dog, sat"
+    assert vox.text.apply_replacements("(cat)", reps.clone()) == "(dog)"
+}
+
+test "replacements case insensitive ascii sequential" {
+    let reps: Vec<(str, str)> = [("Cat", "dog"), ("dog", "bird")]
+    assert vox.text.apply_replacements("CAT sat", reps) == "bird sat"
+    let seq: Vec<(str, str)> = [("a", "b"), ("b", "c")]
+    assert vox.text.apply_replacements("a", seq) == "c"
+    let empty_needle: Vec<(str, str)> = [("", "x")]
+    assert vox.text.apply_replacements("hi", empty_needle) == "hi"
+}
+
+test "replacements url email protection via boundaries" {
+    let reps: Vec<(str, str)> = [("example", "sample")]
+    assert vox.text.apply_replacements("see example.com now", reps.clone()) == "see sample.com now"
+    assert vox.text.apply_replacements("mail bob@example.com", reps.clone()) == "mail bob@sample.com"
+}
+
+test "fillers dropped incl punct attached" {
+    assert vox.text.is_filler_word("uh")
+    assert vox.text.is_filler_word("UM")
+    assert vox.text.is_filler_word("uhh,")
+    assert vox.text.is_filler_word("umm.")
+    assert vox.text.is_filler_word("uhhh;")
+    assert vox.text.is_filler_word("ummm!")
+    assert !vox.text.is_filler_word("uhhuh")
+    assert !vox.text.is_filler_word("the")
+    assert vox.text.postprocess_text("well uh I mean umm hello", defcfg()) == "well i mean hello"
+    let nofill = mk_cfg([], true, false, true)
+    assert vox.text.postprocess_text("well uh hello", nofill.clone()) == "well uh hello"
+}
+
+test "minimal punct strips edges" {
+    assert vox.text.postprocess_text("Hello, world!", defcfg()) == "hello world"
+    assert vox.text.postprocess_text("\"quoted\" word", defcfg()) == "quoted word"
+    assert vox.text.postprocess_text("'tis fine", defcfg()) == "tis fine"
+    assert vox.text.postprocess_text("word... next", defcfg()) == "word next"
+    assert vox.text.postprocess_text("...", defcfg()) == ""
+    assert vox.text.postprocess_text("hello ? world", defcfg()) == "hello? world"
+    assert vox.text.postprocess_text("really?! yes", defcfg()) == "really? yes"
+    assert vox.text.postprocess_text("really!? yes", defcfg()) == "really? yes"
+}
+
+test "minimal punct keeps internal and numbers urls emails" {
+    assert vox.text.postprocess_text("don't stop", defcfg()) == "don't stop"
+    assert vox.text.postprocess_text("3.14 is pi", defcfg()) == "3.14 is pi"
+    assert vox.text.postprocess_text("visit https://example.com/a.b, now", defcfg()) == "visit https://example.com/a.b now"
+    assert vox.text.postprocess_text("mail bob@example.com. please", defcfg()) == "mail bob@example.com please"
+    assert vox.text.postprocess_text("see www.example.com, ok", defcfg()) == "see www.example.com ok"
+}
+
+test "minimal punct smart quotes and dashes" {
+    let quoted = "“hello”"
+    assert vox.text.postprocess_text(quoted, defcfg()) == "hello"
+    let dashed = "one–two—three"
+    assert vox.text.postprocess_text(dashed, defcfg()) == "one two three"
+    let no_min = mk_cfg([], false, true, true)
+    assert vox.text.postprocess_text(dashed, no_min.clone()) == "one–two—three"
+}
+
+test "minimal punct brackets and only-punct" {
+    assert vox.text.postprocess_text("(hello.) world", defcfg()) == "(hello) world"
+    assert vox.text.postprocess_text("hello - world", defcfg()) == "hello world"
+    assert vox.text.postprocess_text("hello -- world", defcfg()) == "hello world"
+    assert vox.text.postprocess_text("a ?! b", defcfg()) == "a? b"
+}
+
+test "lowercase ascii only" {
+    assert vox.text.to_lower_ascii("ABCXYZ012") == "abcxyz012"
+    let no_lower = mk_cfg([], false, false, false)
+    assert vox.text.postprocess_text("Hello World", no_lower.clone()) == "Hello World"
+    let with_lower = mk_cfg([], false, false, true)
+    assert vox.text.postprocess_text("Hello WORLD", with_lower.clone()) == "hello world"
+}
+
+test "postprocess order trim replacements first blanks" {
+    let reps: Vec<(str, str)> = [("um", "well")]
+    assert vox.text.postprocess_text("  um hello  ", mk_cfg(move reps, true, true, true)) == "well hello"
+    assert vox.text.postprocess_text("   ", defcfg()) == ""
+    assert vox.text.postprocess_text("\t Hi \n", defcfg()) == "hi"
+}

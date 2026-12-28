@@ -4,3 +4,5 @@ lib/*.a
 build/
 .deps/
 dist/
+.blood-store/
+blood/.blood/
