@@ -1,0 +1,107 @@
+namespace vox.engine
+
+// Single-session ownership: Engine owns ModelHandle + SessionHandle.
+// A model must outlive every session (transcribe.h L11-27) and at most one
+// transcribe_run may be in flight across all sessions of a model, so the
+// session is pinned to this owner; run_once borrows the session mutably.
+// Mirrors vox.mm VoxEngine::load (L610-646) MINUS prewarm+dummy-run steps:
+// transcribe_parakeet_prewarm_ane is weak in vox.mm and gets a shim in PR3;
+// PR2 load performs no prewarm and no dummy inference run.
+@derive(Copy)
+pub struct Engine {
+    pub model: Option<vox.transcribe_svc.ModelHandle>,
+    pub session: Option<vox.transcribe_svc.SessionHandle>,
+}
+
+pub struct RunResult {
+    pub text: str,
+    pub mel_ms: f32,
+    pub encode_ms: f32,
+    pub decode_ms: f32,
+}
+
+pub fn trim_ws(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && (s.byte(a) == 32 || s.byte(a) == 9 || s.byte(a) == 13 || s.byte(a) == 10) { a += 1 }
+    let b = s.len()
+    while b > a && (s.byte(b - 1) == 32 || s.byte(b - 1) == 9 || s.byte(b - 1) == 13 || s.byte(b - 1) == 10) { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn set_ane_dir(dir: str) needs { vox.transcribe_svc.EnvSet, std.mem.Arena } fails { std.Malformed } {
+    if dir.is_empty() { return }
+    let name = std.ffi.CStr.from_str("TRANSCRIBE_PARAKEET_ANE_DIR")?
+    let val = std.ffi.CStr.from_str(dir)?
+    let _ = vox.transcribe_svc.EnvSet.setenv(name, val, 1)
+}
+
+// Returns .Ok(engine) on success or .Err(status_code) carrying the raw
+// transcribe_status discriminant (missing model file must yield 3).
+pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, std.mem.Arena } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        set_ane_dir(ane_dir)?
+        let path = std.ffi.CStr.from_str(model_path)?
+        let lp = vox.transcribe_svc.model_load_params()
+        lp.backend = vox.transcribe_svc.BackendRequest.Auto
+        // Out-param shape: mut Option<H> (probed live: MutPtr<H> traps when C
+        // writes NULL on failure; Option<H> writes back .None cleanly).
+        let out_m: Option<vox.transcribe_svc.ModelHandle> = .None
+        let st = vox.transcribe_svc.Transcribe.model_load_file(path, lp, mut out_m)
+        let .Some(model) = out_m else { return .Err(vox.transcribe_svc.Status.code(st)) }
+        if st != vox.transcribe_svc.Status.Ok {
+            return .Err(vox.transcribe_svc.Status.code(st))
+        }
+        let sp = vox.transcribe_svc.session_params()
+        sp.n_threads = 4
+        let out_s: Option<vox.transcribe_svc.SessionHandle> = .None
+        let st2 = vox.transcribe_svc.Transcribe.session_init(model, sp, mut out_s)
+        if st2 != vox.transcribe_svc.Status.Ok || out_s.is_none() {
+            // vox.mm leaks the model on session-init failure; free it here so
+            // a failed load never strands a live model handle.
+            vox.transcribe_svc.Transcribe.model_free(model)
+            return .Err(vox.transcribe_svc.Status.code(st2))
+        }
+        let .Some(session) = out_s else { return .Err(vox.transcribe_svc.Status.code(st2)) }
+        .Ok(Engine { model: .Some(model), session: .Some(session) })
+    }
+}
+
+// Session first, then model (vox.mm shutdown order L655-671). Option-guarded:
+// freeing an empty engine is a no-op. Consumes the engine by value.
+pub fn free(move e: Engine) needs { vox.transcribe_svc.Transcribe } {
+    if e.session is .Some(s) { vox.transcribe_svc.Transcribe.session_free(s) }
+    if e.model is .Some(m) { vox.transcribe_svc.Transcribe.model_free(m) }
+}
+
+// Pads <8000 samples with zeros (vox.mm L737-739), timestamps=NONE, flashes
+// timings, then copies full_text immediately (borrowed session-owned ptr,
+// invalid after next run/free) and trims (vox.mm trim_ws).
+// Vocabulary: empty vocab (the --bench default config) passes null/0.
+// Non-empty vocab needs a CStr* array address; Blood 0.0.26 exposes no
+// slice-data-address helper (probed: no addr_of/ptr_of in std.sig), so a
+// non-empty list fails closed to empty text rather than passing a dangling
+// pointer. PR2 bench parity only exercises the empty-vocab path.
+pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
+    let .Some(session) = e.session else { return .None }
+    let buf: Vec<f32> = Vec.with_capacity(if pcm.len() < 8000 { 8000 } else { pcm.len() })
+    for x in pcm { buf.push(x) }
+    while buf.len() < 8000 { buf.push(0.0) }
+    let rp = vox.transcribe_svc.run_params()
+    rp.timestamps = vox.transcribe_svc.Timestamps.None
+    if !vocabulary.is_empty() { return .None }
+    let st = vox.transcribe_svc.Transcribe.run(session, buf, buf.len().to_i32(), rp)
+    let tm = vox.transcribe_svc.timings()
+    let tst = vox.transcribe_svc.Transcribe.get_timings(session, mut tm)
+    let mel: f32 = 0.0
+    let enc: f32 = 0.0
+    let dec: f32 = 0.0
+    if tst == vox.transcribe_svc.Status.Ok {
+        mel = tm.mel_ms
+        enc = tm.encode_ms
+        dec = tm.decode_ms
+    }
+    if st != vox.transcribe_svc.Status.Ok { return .None }
+    let borrowed = vox.transcribe_svc.Transcribe.full_text(session)
+    let owned = borrowed.to_str()?
+    .Some(RunResult { text: trim_ws(owned), mel_ms: mel, encode_ms: enc, decode_ms: dec })
+}

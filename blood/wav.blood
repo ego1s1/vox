@@ -1,0 +1,80 @@
+namespace vox.wav
+
+fn u16le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + (d[at + 1].to_u64() << 8)
+}
+
+fn u32le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + (d[at + 1].to_u64() << 8) + (d[at + 2].to_u64() << 16) + (d[at + 3].to_u64() << 24)
+}
+
+fn tag_eq(d: [u8], at: u64, t: str) -> bool {
+    let tb = std.bytes.of_str(t)
+    if tb.len() != 4 { return false }
+    d[at] == tb[0] && d[at + 1] == tb[1] && d[at + 2] == tb[2] && d[at + 3] == tb[3]
+}
+
+// Hand-rolled RIFF parser mirroring vox.mm load_wav_16k (L1362-1420):
+// any RIFF >=44B with fmt+data; fmt1/16-bit and fmt3/32-bit float;
+// channel-mean; odd-pad chunk skip; 8-bit yields zeros (neither branch
+// writes, out pre-zeroed); sample rate NOT enforced (sr==0 rejects only).
+// Returns .None on any load failure (missing file, <44B, non-RIFF, bad chunk).
+pub fn load_wav_16k(path: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let d = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    parse_wav(d)
+}
+
+pub fn parse_wav(d: Vec<u8>) -> Option<Vec<f32>> {
+    if d.len() < 44 { return .None }
+    if !tag_eq(d, 0, "RIFF") { return .None }
+    let fmt: u64 = 0
+    let ch: u64 = 0
+    let sr: u64 = 0
+    let bits: u64 = 0
+    let pcm_at: u64 = 0
+    let pcm_sz: u64 = 0
+    let have_pcm = false
+    let off: u64 = 12
+    while off + 8 <= d.len() {
+        let sz = u32le(d, off + 4)
+        let pay = off + 8
+        if pay + sz > d.len() { sz = d.len() - pay }
+        if tag_eq(d, off, "fmt ") && sz >= 16 {
+            fmt = u16le(d, pay)
+            ch = u16le(d, pay + 2)
+            sr = u32le(d, pay + 4)
+            bits = u16le(d, pay + 14)
+        } else if tag_eq(d, off, "data") {
+            pcm_at = pay
+            pcm_sz = sz
+            have_pcm = true
+            break
+        }
+        off = pay + sz + (sz & 1)
+    }
+    if !have_pcm || ch == 0 || sr == 0 { return .None }
+    let bps = bits / 8
+    if bps == 0 { return .None }
+    let frame_sz = bps * ch
+    let frames = pcm_sz / frame_sz
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let i: u64 = 0
+    while i < frames {
+        let acc: f32 = 0.0
+        let c: u64 = 0
+        while c < ch {
+            let p = pcm_at + (i * ch + c) * bps
+            if fmt == 3 && bits == 32 {
+                acc += std.f32.from_bits(d[p].to_u32() + (d[p + 1].to_u32() << 8) + (d[p + 2].to_u32() << 16) + (d[p + 3].to_u32() << 24))
+            } else if fmt == 1 && bits == 16 {
+                let v = (d[p].to_u64() + (d[p + 1].to_u64() << 8)).to_i32()
+                let sv = if v >= 32768 { v - 65536 } else { v }
+                acc += sv.to_f32() / 32768.0
+            }
+            c += 1
+        }
+        out.push(acc / ch.to_f32())
+        i += 1
+    }
+    .Some(out)
+}

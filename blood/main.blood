@@ -1,0 +1,98 @@
+namespace vox
+
+// --history: STUB in PR2. PR1 (blood/pure-core) owns the real history impl
+// (reads ~/.local/share/vox/history.ndjson, keeps LAST N non-empty texts,
+// newest-first "%zu. %s"). PR2 keeps dispatch so PRs stack: prints nothing,
+// rc 0 for any --history form. PR1 merge replaces this arm.
+
+// vlog formatter (pure; Clock supplies the timestamp at the call site).
+// vox.mm vlog: "%02d:%02d:%02d.%03d vox: " + message + "\n" to stderr.
+pub fn vlog_prefix(hour: u64, minute: u64, second: u64, ms: u64) -> str {
+    let s = ""
+    s.push_u64_pad_start(hour, 2, std.text.Char(48))
+    s.push(":")
+    s.push_u64_pad_start(minute, 2, std.text.Char(48))
+    s.push(":")
+    s.push_u64_pad_start(second, 2, std.text.Char(48))
+    s.push(".")
+    s.push_u64_pad_start(ms, 3, std.text.Char(48))
+    s.push(" vox: ")
+    s
+}
+
+pub fn bench_error_line(hour: u64, minute: u64, second: u64, ms: u64, model_path: str, status: i32) -> str {
+    "${vlog_prefix(hour, minute, second, ms)}failed to load model $model_path (status=$status)\n"
+}
+
+fn now_parts() -> (u64, u64, u64, u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.sys.Clock.wall())?
+    (dt.time.hour.to_u64(), dt.time.minute.to_u64(), dt.time.second.to_u64(), dt.time.nano.to_u64() / 1000000)
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(s)?
+}
+
+// --bench / --bench-cold error-path parity (vox.mm L2802-2817):
+//   wav fail   -> stderr "vox: failed to load wav <path>\n" (NO timestamp), rc 1
+//   model fail -> stderr "<HH:MM:SS.mmm> vox: failed to load model <path> (status=<n>)", rc 1
+// Success is gated on models (absent in PR2): if load unexpectedly succeeds,
+// print the gated line and rc 1 (documented divergence: baseline would run
+// inference and print 3 run lines + rc 0).
+// Config: baseline load_config() reads ~/.config/vox/config.json with silent
+// defaults; PR2 hardcodes the compiled-in defaults (documented: config read
+// lands with PR1 pure-core config). Env override for tests: VOX_MODEL_PATH /
+// VOX_ANE_DIR when set (non-empty), else defaults.
+fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, std.Unsafe, std.mem.Arena } {
+    try {
+        let pcm_opt = vox.wav.load_wav_16k(wav_path)
+        let .Some(pcm) = pcm_opt else {
+            err_line("vox: failed to load wav $wav_path\n")?
+            return 1
+        }
+        let home = std.sys.home_dir() ?? ""
+        let model_default = if home.is_empty() { "~/.local/share/vox/models/parakeet-unified-en-0.6b-Q8_0.gguf" } else { "$home/.local/share/vox/models/parakeet-unified-en-0.6b-Q8_0.gguf" }
+        let ane_default = if home.is_empty() { "~/.local/share/vox/models/parakeet-unified-en-0.6b.ane" } else { "$home/.local/share/vox/models/parakeet-unified-en-0.6b.ane" }
+        let model_path = std.sys.Env.var("VOX_MODEL_PATH") ?? model_default
+        let ane_dir = std.sys.Env.var("VOX_ANE_DIR") ?? ane_default
+        let loaded = vox.engine.load(model_path, ane_dir)?
+        match loaded {
+            .Err(code) => {
+                let (h, m, sec, ms) = now_parts()?
+                err_line(bench_error_line(h, m, sec, ms, model_path, code))?
+                1
+            }
+            .Ok(engine) => {
+                // Models present is out of PR2 scope; still exercise run_once
+                // once so the binding path is live, then report gated.
+                let e = engine
+                let _ = vox.engine.run_once(mut e, move pcm, [])?
+                vox.engine.free(move e)
+                err_line("vox: inference gated on models (PR2 bench error-path only)\n")?
+                1
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, std.mem.Arena } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--history" {
+            return 0
+        }
+        if args.len() > 1 && (args[0] == "--bench" || args[0] == "--bench-cold") {
+            return bench(args[1], args[0] == "--bench-cold")
+        }
+        // No-arg / unknown args fall through to the GUI in baseline. PR3+
+        // owns the AppKit host; PR2 exits 0 silently (documented divergence:
+        // baseline with models absent prints two vlog lines then exits 0;
+        // with models present it blocks in the GUI runloop).
+        0
+    }
+    }
+}

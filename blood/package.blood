@@ -1,0 +1,13 @@
+Package {
+    name: "vox"
+    version: "0.1.0"
+    entry: "vox.main"
+    ffi: Ffi {
+        symbols: ["transcribe_*", "setenv"]
+        macos: Link {
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-base", "ggml-metal", "c++"]
+            ld_flags: ["-Lvendor/lib"]
+            frameworks: ["Accelerate", "AppKit", "AudioToolbox", "AVFoundation", "CoreAudio", "CoreGraphics", "CoreML", "CoreText", "Foundation", "Metal", "MetalKit", "QuartzCore"]
+        }
+    }
+}

@@ -4,3 +4,6 @@ lib/*.a
 build/
 .deps/
 dist/
+# Blood PR2: vendored libs are tracked (make blood-vendor); store dir is not.
+blood/.blood/
+blood/vox-blood-bin

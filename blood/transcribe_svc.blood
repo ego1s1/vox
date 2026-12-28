@@ -1,0 +1,223 @@
+priv fn keep<T>(_v: T) {}
+
+namespace vox.transcribe_svc
+
+// Field order/types mirror include/transcribe.h. POINTER fields that Blood
+// 0.0.26 refuses to cross in a mut record (CStr/MutPtr are handle/refined
+// fields; probed) use raw u64 addresses with 0 = NULL: ModelLoadParams.device,
+// RunParams.language/target_language/prompt/prefix/fallback_language/
+// vocabulary/allowed_languages/family. Null is the only value PR2 passes.
+
+// ModelLoadParams L1141-1147, SessionParams L1183-1188,
+// RunParams L1343-1368, Timings L2616-2622. struct_size is field 0 in all.
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum BackendRequest { Auto, Cpu, Metal, Vulkan, CpuAccel, Cuda, Rocm }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum KvType { Auto, F32, F16 }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum Task { Transcribe, Translate, Instruct }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum Timestamps { None, Auto, Segment, Word, Token }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum PncMode { Default, Off, On }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum ItnMode { Default, Off, On }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum DiarizeMode { Default, Off, On }
+
+@repr(i32)
+@derive(Copy, Eq)
+pub enum TranscriptStyle { Default, Verbatim, Clean }
+
+// transcribe.h L197-321. Discriminants are contractual; Ok=0, FileNotFound=3,
+// BadStructSize=14 are load-bearing for the --bench error path and tests.
+@repr(i32)
+@derive(Copy, Eq)
+pub enum Status {
+    Ok,
+    InvalidArg,
+    NotImplemented,
+    FileNotFound,
+    Gguf,
+    UnsupportedArch,
+    UnsupportedVariant,
+    Oom,
+    Backend,
+    SampleRate,
+    UnsupportedLanguage,
+    UnsupportedTask,
+    UnsupportedTimestamps,
+    Aborted,
+    BadStructSize,
+    UnsupportedPnc,
+    UnsupportedItn,
+    InputTooLong,
+    OutputTruncated,
+    OutputRepetition,
+    UnsupportedRole,
+    InputTooShort,
+}
+
+pub fn Status.code(s: Status) -> i32 {
+    match s {
+        Status.Ok => 0,
+        Status.InvalidArg => 1,
+        Status.NotImplemented => 2,
+        Status.FileNotFound => 3,
+        Status.Gguf => 4,
+        Status.UnsupportedArch => 5,
+        Status.UnsupportedVariant => 6,
+        Status.Oom => 7,
+        Status.Backend => 8,
+        Status.SampleRate => 9,
+        Status.UnsupportedLanguage => 10,
+        Status.UnsupportedTask => 11,
+        Status.UnsupportedTimestamps => 12,
+        Status.Aborted => 13,
+        Status.BadStructSize => 14,
+        Status.UnsupportedPnc => 15,
+        Status.UnsupportedItn => 16,
+        Status.InputTooLong => 17,
+        Status.OutputTruncated => 18,
+        Status.OutputRepetition => 19,
+        Status.UnsupportedRole => 20,
+        Status.InputTooShort => 21,
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ModelLoadParams {
+    pub struct_size: u64,
+    pub backend: BackendRequest,
+    pub device: u64,
+    pub no_mmap: bool,
+    pub metadata_only: bool,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SessionParams {
+    pub struct_size: u64,
+    pub n_threads: i32,
+    pub kv_type: KvType,
+    pub n_ctx: i32,
+}
+
+@repr(C)
+pub struct RunParams {
+    pub struct_size: u64,
+    pub task: Task,
+    pub timestamps: Timestamps,
+    pub pnc: PncMode,
+    pub itn: ItnMode,
+    pub diarize: DiarizeMode,
+    pub language: u64,
+    pub target_language: u64,
+    pub keep_special_tags: bool,
+    pub family: u64,
+    pub spec_k_drafts: i32,
+    pub vocabulary: u64,
+    pub n_vocabulary: i32,
+    pub prompt: u64,
+    pub prefix: u64,
+    pub transcript_style: TranscriptStyle,
+    pub allowed_languages: u64,
+    pub n_allowed_languages: i32,
+    pub fallback_language: u64,
+    pub min_allowed_mass: f32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Timings {
+    pub struct_size: u64,
+    pub load_ms: f32,
+    pub mel_ms: f32,
+    pub encode_ms: f32,
+    pub decode_ms: f32,
+}
+
+// Opaque C handles. NULL crosses as .None via Option guards (ffi guide: bare
+// handle params trap on NULL). Model must outlive Session (transcribe.h L11-27).
+@repr(transparent)
+@derive(Copy)
+pub struct ModelHandle { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct SessionHandle { priv raw: u64 }
+
+extern service Transcribe {
+    fn model_load_params_init(mut p: ModelLoadParams) -> () = "transcribe_model_load_params_init"
+    fn model_load_file(path: std.ffi.CStr, p: ModelLoadParams, mut out: Option<ModelHandle>) -> Status = "transcribe_model_load_file"
+    fn session_params_init(mut p: SessionParams) -> () = "transcribe_session_params_init"
+    fn session_init(model: ModelHandle, p: SessionParams, mut out: Option<SessionHandle>) -> Status = "transcribe_session_init"
+    fn session_free(s: SessionHandle) -> () = "transcribe_session_free"
+    fn model_free(m: ModelHandle) -> () = "transcribe_model_free"
+    fn run_params_init(mut p: RunParams) -> () = "transcribe_run_params_init"
+    fn run(session: SessionHandle, pcm: [f32], n: i32, p: RunParams) -> Status = "transcribe_run"
+    fn timings_init(mut t: Timings) -> () = "transcribe_timings_init"
+    fn get_timings(session: SessionHandle, mut out: Timings) -> Status = "transcribe_get_timings"
+    fn full_text(session: SessionHandle) -> std.ffi.CStr = "transcribe_full_text"
+}
+
+// std.sys.Env has no setter (probe: var/vars/snapshot read-only, no setenv in
+// std.sig). vox.mm setenv()s TRANSCRIBE_PARAKEET_ANE_DIR before load, so a
+// tiny local extern covers it. Allowed: local Ffi {} symbols ["setenv"].
+extern service EnvSet {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+// Zeroed params: struct_size=0 must yield BadStructSize (14) live. Every enum
+// .Auto/.Default is 0, handles null, pointers empty: mirrors C {0} init.
+pub fn zero_model_load_params() -> ModelLoadParams {
+    ModelLoadParams { struct_size: 0, backend: BackendRequest.Auto, device: 0, no_mmap: false, metadata_only: false }
+}
+
+pub fn zero_run_params() -> RunParams {
+    RunParams { struct_size: 0, task: Task.Transcribe, timestamps: Timestamps.None, pnc: PncMode.Default, itn: ItnMode.Default, diarize: DiarizeMode.Default, language: 0, target_language: 0, keep_special_tags: false, family: 0, spec_k_drafts: 0, vocabulary: 0, n_vocabulary: 0, prompt: 0, prefix: 0, transcript_style: TranscriptStyle.Default, allowed_languages: 0, n_allowed_languages: 0, fallback_language: 0, min_allowed_mass: 0.0 }
+}
+
+pub fn zero_timings() -> Timings {
+    Timings { struct_size: 0, load_ms: 0.0, mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0 }
+}
+
+// Init-stamped params: caller fills struct_size=0 then *_init stamps it.
+pub fn model_load_params() -> ModelLoadParams needs { Transcribe } {
+    let p = zero_model_load_params()
+    Transcribe.model_load_params_init(mut p)
+    p
+}
+
+pub fn session_params() -> SessionParams needs { Transcribe } {
+    let p = SessionParams { struct_size: 0, n_threads: 0, kv_type: KvType.Auto, n_ctx: 0 }
+    Transcribe.session_params_init(mut p)
+    p
+}
+
+pub fn run_params() -> RunParams needs { Transcribe } {
+    let p = zero_run_params()
+    Transcribe.run_params_init(mut p)
+    p
+}
+
+pub fn timings() -> Timings needs { Transcribe } {
+    let t = zero_timings()
+    Transcribe.timings_init(mut t)
+    t
+}
