@@ -1,0 +1,195 @@
+// vox_shim.h — C ABI between the Blood app (package `vox`) and the native shim.
+// Ported from vox.mm (read-only upstream reference) — see header in vox_shim.mm
+// for the full line map. This header is the single source of truth for the
+// Blood <-> C boundary: every symbol, struct layout and enum value exists in
+// exactly one place here and is mirrored in main.blood by hand (Blood has no
+// header importer; the sizes are asserted in main_tests.blood).
+//
+// Ownership: strings are borrowed NUL-terminated `char*` for the duration of
+// the call. Audio PCM is copied out into a caller-owned buffer. Tap/HUD
+// structs are stack values passed by pointer. The `state` handle in
+// vox_app_run is an opaque u64 Blood owns (std.hot box handle); the shim only
+// forwards it to the Blood exports.
+#ifndef VOX_SHIM_H
+#define VOX_SHIM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---------------------------------------------------------------------------
+// Blood-side exports the shim calls (must exist in the Blood package).
+// Declared here so the required surface is a compile error if missing.
+// `@export` symbols in Blood land as plain C symbols (probe-verified).
+// ---------------------------------------------------------------------------
+
+// Tap trampoline calls this for every CGEvent-tap event. Return value:
+//   0 = pass event through unchanged
+//   1 = swallow (NULL) the event
+//   2 = swallow and ring the paste-last hook (vox_on_paste_last)
+// The shim also handles tap-disabled re-enable and the synthetic-tag filter
+// itself before calling; tagged (synthetic) events still reach Blood with
+// `tagged=1` so Blood sequencing can observe them if it wants.
+typedef struct VoxTapEvent {
+    uint32_t type;      // CGEventType raw value (kCGEventKeyDown=10, FlagsChanged=12, ...)
+    int64_t  keycode;   // kCGKeyboardEventKeycode, 0 for non-key events
+    uint64_t flags;     // CGEventFlags raw bitmask (incl. kCGEventFlagMaskSecondaryFn)
+    uint8_t  tagged;    // 1 iff kCGEventSourceUserData == VOX_SYNTHETIC_TAG
+    uint8_t  _pad[7];
+} VoxTapEvent;
+
+int32_t vox_tap_event(uint64_t state, VoxTapEvent * ev);
+
+// App-level hooks. Return value is ignored except where noted; stubs return 0.
+int32_t vox_on_begin(uint64_t state, int32_t locked);
+int32_t vox_on_end(uint64_t state, int32_t commit, const char * reason);
+int32_t vox_on_paste_last(uint64_t state);
+int32_t vox_on_live(uint64_t state, float level, const float * bands9);
+
+// HUD tick: Blood fills `snap` (mode/bands/level/text) from its own state.
+// The shim reads the struct after the call. Text is a borrowed CStr or NULL.
+typedef struct VoxHudSnap {
+    uint32_t mode;            // 0 hidden, 1 recording, 2 processing, 3 copied, 4 closing
+    float    bands[9];
+    float    level;
+    uint8_t  locked;
+    uint8_t  _pad0[3];
+    uint8_t  text[8];         // inline bytes, shim reads to first NUL
+} VoxHudSnap;
+
+// Blood-owned HUD spring state mirroring hud_state.blood HudState field for
+// field. Blood integrates tickWithBands (vox.mm:1611-1703); the shim view
+// renders this copy. Transcript text never crosses in this struct: it is
+// handed separately through vox_hud_set_text (CStr) on live updates, so the
+// old inline text[8] truncation (7 usable bytes) is gone. Layout asserted
+// in main_tests.blood (size 152, align 4).
+typedef struct VoxHudState {
+    float    bar_pos[9];
+    float    bar_vel[9];
+    float    scale;
+    float    scale_vel;
+    float    opacity;
+    float    rim_flash;
+    float    aura;
+    float    phase;
+    float    check_prog;
+    float    pill_w;
+    float    pill_w_vel;
+    float    pill_h;
+    float    pill_h_vel;
+    float    text_alpha;
+    float    text_pulse;
+    float    scroll_y;
+    float    scroll_vel;
+    float    measured_text_h;
+    float    peak_text_h;
+    uint8_t  has_live_text;
+    uint8_t  _pad0[3];
+    uint32_t mode;
+    uint8_t  locked;
+    uint8_t  _pad1[3];
+} VoxHudState;
+
+int32_t vox_hud_tick(uint64_t state, VoxHudState * snap, float dt);
+
+// ---------------------------------------------------------------------------
+// Shim-side API (implemented in vox_shim.mm, declared `extern service` in Blood)
+// ---------------------------------------------------------------------------
+
+// Tag stamped on the synthetic Cmd+V paste events (vox.mm:40, 'VOX1').
+#define VOX_SYNTHETIC_TAG 0x564F5831LL
+
+// Input target enum (vox.mm:505-509): 0 NativeEditable, 1 MaybeEditable, 2 NotEditable.
+enum {
+    VOX_TARGET_NATIVE_EDITABLE = 0,
+    VOX_TARGET_MAYBE_EDITABLE  = 1,
+    VOX_TARGET_NOT_EDITABLE    = 2
+};
+
+// HUD modes (vox.mm:1428-1434): 0 Hidden, 1 Recording, 2 Processing, 3 Copied, 4 Closing.
+enum {
+    VOX_HUD_HIDDEN     = 0,
+    VOX_HUD_RECORDING  = 1,
+    VOX_HUD_PROCESSING = 2,
+    VOX_HUD_COPIED     = 3,
+    VOX_HUD_CLOSING    = 4
+};
+
+// Runs the accessory NSApplication with VoxController as delegate.
+// Returns 0 on clean termination. Blocks until the app quits.
+int32_t vox_app_run(uint64_t state);
+
+// Installs the CGEventTap (session/head/default, FlagsChanged|KeyDown) on the
+// main run loop. Returns true iff the tap port was created and enabled.
+// Safe to call when already installed (returns true).
+bool vox_tap_install(uint64_t state);
+
+// True iff `ud` equals the synthetic paste tag (vox.mm:2021).
+bool vox_is_synthetic(int64_t ud);
+
+// Audio (owns the AudioQueue; RT callback stays in C++):
+//   start: begin capture for `sid`, pinning `mic_uid` when non-NULL/non-empty.
+//   pcm_len/pcm_copy: copy-out of captured samples since start.
+//   levels: read the 9 live bands + RMS level (NULL-out allowed).
+//   stop: stop capture for `sid` (0 = any), copies PCM out, returns count.
+//   snapshot: gated live copy-out (>=3840 samples + voice, settled >=voice+1920).
+//   last_voice: sample index of last voiced window.
+bool     vox_audio_start(uint32_t sid, const char * mic_uid);
+bool     vox_audio_start_async(uint32_t sid, const char * mic_uid);
+uint64_t vox_audio_pcm_len(void);
+uint64_t vox_audio_pcm_copy(float * out, uint64_t cap);
+void     vox_audio_levels(float * bands9, float * level);
+uint64_t vox_audio_stop(uint32_t sid);
+bool     vox_audio_snapshot(uint32_t sid, uint64_t last_snap, uint64_t min_delta,
+                            float * out, uint64_t cap, uint64_t * out_voice, uint64_t * out_len);
+uint64_t vox_audio_last_voice(void);
+// Probe helper: start+stop on a detached worker with a bounded wait, so a
+// blocking mic-permission prompt cannot wedge the caller. Returns 1 started,
+// 0 start-failed, -1 timed-out(blocked). Encodes poll result in *len_out.
+int32_t vox_audio_probe(const char * mic_uid, uint32_t sid, uint64_t wait_ms, uint64_t * len_out);
+
+// Focused-input detection (AX system-wide, 15 ms timeouts, vox.mm:1210-1295).
+// Writes the frontmost app name into `buf` (always NUL-terminated when cap>0),
+// returns the target enum above.
+int32_t vox_detect_target(char * buf, uint64_t cap);
+
+// Paste `text` per `target` (pasteboard transient types + save/restore with
+// 350 ms changeCount guard, vox.mm:1297-1343). Returns true if text was handed
+// to the pasteboard (NotEditable leaves it on the clipboard without Cmd+V).
+bool vox_deliver_text(const char * text, int32_t target);
+
+// Tink/Pop blip (vox.mm:1345-1356). No-op when `enabled` is false.
+void vox_play_blip(bool start_sound, bool enabled, float volume);
+
+// ANE prewarm via the weak transcribe symbol (vox.mm:503, 716).
+// Returns false when the symbol is absent (Blood falls back to a silent run).
+bool vox_prewarm_ane(uint64_t session_raw, bool long_bucket);
+
+// Live transcript text + CT measurement (vox.mm:1584-1609): Blood pushes
+// cleaned live text here on updates; the shim measures it for the Blood
+// scroll spring and draws it at full width (no inline truncation).
+void  vox_hud_set_text(const char * text);
+float vox_hud_measured_height(void);
+
+// HUD panel lifecycle:
+//   show: present the borderless ScreenSaver-level panel on the mouse screen.
+//   tick: one CADisplayLink step — calls vox_hud_tick, advances the spring
+//         state, redraws. Returns false when fully hidden/closed.
+//   hide: begin close animation.
+// Synthetic trampoline entry for --shim-probe2: runs the exact
+// event_tap_cb tail (vox_tap_event + paste-last) without a real tap.
+int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state);
+void vox_hud_show(uint64_t state);
+bool vox_hud_tick_once(uint64_t state);
+void vox_hud_hide(void);
+bool vox_hud_visible(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // VOX_SHIM_H

@@ -1,0 +1,123 @@
+namespace vox.hud_state_tests
+
+test "fresh matches upstream init" {
+    let h = vox.hud_state.fresh()
+    assert h.scale == 0.72
+    assert h.opacity == 0.0
+    assert h.pill_w == 116.0
+    assert h.pill_h == 34.0
+    assert h.mode == 0u32
+    assert h.bar_pos[0] == 0.14
+    assert h.bar_pos[4] == 0.14
+}
+
+test "begin enter from hidden pops scale" {
+    let h = vox.hud_state.begin_enter(vox.hud_state.fresh(), true)
+    assert h.mode == 1u32
+    assert h.locked
+    assert h.scale == 0.76
+    assert h.scale_vel == 4.0
+    assert h.opacity == 0.0
+    assert h.rim_flash == 1.0
+    assert h.check_prog == 0.0
+    assert h.bar_pos[0] == 0.12
+}
+
+test "begin enter while recording keeps scale and flashes rim" {
+    let h = vox.hud_state.fresh()
+    h.mode = 1
+    h.scale = 0.9
+    h.scale_vel = 0.5
+    let n = vox.hud_state.begin_enter(h, false)
+    assert n.scale == 0.9
+    assert n.scale_vel == 0.5
+    assert n.rim_flash == 0.75
+    assert !n.locked
+}
+
+test "begin copied resets text and boosts scale velocity" {
+    let h = vox.hud_state.fresh()
+    h.mode = 1
+    h.scale_vel = 1.0
+    h.has_live_text = true
+    let n = vox.hud_state.begin_copied(h)
+    assert n.mode == 3u32
+    assert n.scale_vel == 3.2
+    assert n.rim_flash == 1.0
+    assert n.check_prog == 0.0
+    assert !n.has_live_text
+}
+
+test "begin close from hidden is a no-op" {
+    let h = vox.hud_state.begin_close(vox.hud_state.fresh())
+    assert h.mode == 0u32
+    let r = vox.hud_state.fresh()
+    r.mode = 1
+    let n = vox.hud_state.begin_close(r)
+    assert n.mode == 4u32
+}
+
+test "step clamps dt and advances phase" {
+    let (n, alive) = vox.hud_state.step(vox.hud_state.fresh(), [0.0; 9], 0.0, 1, false, 1.0)
+    assert alive
+    // dt clamped to 1/30: phase += 9/30 = 0.3
+    assert n.phase > 0.29 && n.phase < 0.31
+    assert n.mode == 1u32
+}
+
+test "recording step lifts bars toward energy" {
+    let h = vox.hud_state.fresh()
+    h.mode = 1
+    let loud: [f32; 9] = [1.0; 9]
+    let (n1, _) = vox.hud_state.step(h, loud, 1.0, 1, false, 1.0 / 120.0)
+    let (n2, _) = vox.hud_state.step(n1, loud, 1.0, 1, false, 1.0 / 120.0)
+    assert n2.bar_pos[4] > h.bar_pos[4]
+}
+
+test "processing step uses travelling wave targets" {
+    let h = vox.hud_state.fresh()
+    h.mode = 2
+    let (n1, _) = vox.hud_state.step(h, [0.0; 9], 0.0, 2, false, 1.0 / 120.0)
+    // Phase rate 21.6/s in processing vs 9/s recording.
+    assert n1.phase > 0.17 && n1.phase < 0.19
+}
+
+test "copied step advances check progress" {
+    let h = vox.hud_state.fresh()
+    h.mode = 3
+    let (n1, _) = vox.hud_state.step(h, [0.0; 9], 0.0, 3, false, 1.0 / 30.0)
+    assert n1.check_prog > 0.18 && n1.check_prog < 0.20
+}
+
+test "closing fades opacity and reports dead below threshold" {
+    let h = vox.hud_state.fresh()
+    h.mode = 4
+    h.opacity = 0.01
+    let (n1, alive) = vox.hud_state.step(h, [0.0; 9], 0.0, 4, false, 1.0 / 30.0)
+    assert n1.opacity < 0.01
+    assert !alive
+}
+
+test "live text widens pill and scrolls past viewport" {
+    let h = vox.hud_state.begin_enter(vox.hud_state.fresh(), false)
+    h = vox.hud_state.set_measured(h, true, 300.0)
+    let (n1, _) = vox.hud_state.step(h, [0.2; 9], 0.2, 1, false, 1.0 / 30.0)
+    assert n1.pill_w > 116.0
+    assert n1.scroll_y >= 0.0
+    assert n1.peak_text_h == 300.0
+}
+
+test "set measured empty clears heights but keeps pulse" {
+    let h = vox.hud_state.fresh()
+    h = vox.hud_state.set_measured(h, true, 100.0)
+    let n = vox.hud_state.set_measured(h, false, 0.0)
+    assert n.measured_text_h == 0.0
+    assert n.peak_text_h == 0.0
+    assert n.text_pulse == 1.0
+}
+
+test "envelope table matches upstream bars" {
+    assert vox.hud_state.envelope(0) == 0.36
+    assert vox.hud_state.envelope(4) == 1.00
+    assert vox.hud_state.envelope(8) == 0.36
+}

@@ -1,6 +1,94 @@
 namespace vox
 
+// Integrated entry: --history (pure core), --bench/--bench-cold (transcribe
+// binding), --shim-probe (native shim), fallthrough to the GUI app run.
+// Layout note: TapEvent / HudSnap / VoxHudState mirror vox_shim.h by hand;
+// sizes are asserted in main_tests.blood. Keep the two in lockstep.
 
+@repr(C) @derive(Copy)
+pub struct TapEvent {
+    pub typ: u32,
+    pub keycode: i64,
+    pub flags: u64,
+    pub tagged: u8,
+    pub _pad: [u8; 7],
+}
+
+@repr(C) @derive(Copy)
+pub struct HudSnap {
+    pub mode: u32,
+    pub bands: [f32; 9],
+    pub level: f32,
+    pub locked: bool,
+    pub _pad0: [u8; 3],
+    // Legacy inline transcript bytes (slice3 probe layout, kept only for
+    // the layout test). Live text now crosses via vox_hud_set_text (CStr);
+    // this field must stay zero in the integrated app.
+    pub text: [u8; 8],
+}
+
+@repr(C) @derive(Copy)
+pub struct VoxHudState {
+    pub bar_pos: [f32; 9],
+    pub bar_vel: [f32; 9],
+    pub scale: f32,
+    pub scale_vel: f32,
+    pub opacity: f32,
+    pub rim_flash: f32,
+    pub aura: f32,
+    pub phase: f32,
+    pub check_prog: f32,
+    pub pill_w: f32,
+    pub pill_w_vel: f32,
+    pub pill_h: f32,
+    pub pill_h_vel: f32,
+    pub text_alpha: f32,
+    pub text_pulse: f32,
+    pub scroll_y: f32,
+    pub scroll_vel: f32,
+    pub measured_text_h: f32,
+    pub peak_text_h: f32,
+    pub has_live_text: bool,
+    pub _pad0: [u8; 3],
+    pub mode: u32,
+    pub locked: bool,
+    pub _pad1: [u8; 3],
+}
+
+pub const SYNTHETIC_TAG: i64 = 1448040497
+
+// Shim extern services. VoxSys is the GUI/main-thread surface; Prewarmer is
+// shareable because the engine worker (Tasks fork) calls it off-thread.
+shareable extern service Prewarmer {
+    fn vox_prewarm_ane(session_raw: u64, long_bucket: bool) -> bool = "vox_prewarm_ane"
+}
+
+shareable extern service VoxSys {
+    fn vox_app_run(state: u64) -> i32 = "vox_app_run"
+    fn vox_tap_install(state: u64) -> bool = "vox_tap_install"
+    fn vox_is_synthetic(ud: i64) -> bool = "vox_is_synthetic"
+    fn vox_audio_start(sid: u32, mic_uid: std.ffi.CStr) -> bool = "vox_audio_start"
+    fn vox_audio_start_async(sid: u32, mic_uid: std.ffi.CStr) -> bool = "vox_audio_start_async"
+    fn vox_audio_pcm_len() -> u64 = "vox_audio_pcm_len"
+    fn vox_audio_pcm_copy(mut out: [f32], cap: u64) -> u64 = "vox_audio_pcm_copy"
+    fn vox_audio_levels(mut bands: [f32], mut level: f32) -> () = "vox_audio_levels"
+    fn vox_audio_stop(sid: u32) -> u64 = "vox_audio_stop"
+    fn vox_audio_snapshot(sid: u32, last_snap: u64, min_delta: u64, mut out: [f32], cap: u64, mut voice: u64, mut len: u64) -> bool = "vox_audio_snapshot"
+    fn vox_audio_last_voice() -> u64 = "vox_audio_last_voice"
+    fn vox_audio_probe(mic_uid: std.ffi.CStr, sid: u32, wait_ms: u64, mut len_out: u64) -> i32 = "vox_audio_probe"
+    fn vox_detect_target(mut buf: [u8], cap: u64) -> i32 = "vox_detect_target"
+    fn vox_deliver_text(text: std.ffi.CStr, target: i32) -> bool = "vox_deliver_text"
+    fn vox_play_blip(start_sound: bool, enabled: bool, volume: f32) -> () = "vox_play_blip"
+    fn vox_hud_show(state: u64) -> () = "vox_hud_show"
+    fn vox_hud_tick_once(state: u64) -> bool = "vox_hud_tick_once"
+    fn vox_hud_hide() -> () = "vox_hud_hide"
+    fn vox_hud_visible() -> bool = "vox_hud_visible"
+    fn vox_hud_set_text(text: std.ffi.CStr) -> () = "vox_hud_set_text"
+    fn vox_hud_measured_height() -> f32 = "vox_hud_measured_height"
+    fn vox_tap_trampoline_for_test(mut ev: TapEvent, state: u64) -> i32 = "vox_tap_trampoline_for_test"
+}
+
+// --history helpers (slice1 ownership; atoi mirrors upstream argc parse).
 pub fn atoi_like(s: str) -> i64 {
     let n = s.len()
     let i: u64 = 0u64
@@ -33,48 +121,363 @@ pub fn history_count(arg2: Option<str>) -> u64 {
     if v < 1i64 { 1u64 } else { v.to_u64() }
 }
 
+// vlog formatter (pure; Clock supplies the timestamp at the call site).
+// vox.mm vlog: "%02d:%02d:%02d.%03d vox: " + message + "\n" to stderr.
+pub fn vlog_prefix(hour: u64, minute: u64, second: u64, ms: u64) -> str {
+    let s = ""
+    s.push_u64_pad_start(hour, 2, std.text.Char(48))
+    s.push(":")
+    s.push_u64_pad_start(minute, 2, std.text.Char(48))
+    s.push(":")
+    s.push_u64_pad_start(second, 2, std.text.Char(48))
+    s.push(".")
+    s.push_u64_pad_start(ms, 3, std.text.Char(48))
+    s.push(" vox: ")
+    s
+}
+
+pub fn bench_error_line(hour: u64, minute: u64, second: u64, ms: u64, model_path: str, status: i32) -> str {
+    "${vlog_prefix(hour, minute, second, ms)}failed to load model $model_path (status=$status)\n"
+}
+
+fn now_parts() -> (u64, u64, u64, u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let dt = std.time.local(std.sys.Clock.wall())?
+    (dt.time.hour.to_u64(), dt.time.minute.to_u64(), dt.time.second.to_u64(), dt.time.nano.to_u64() / 1000000)
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(s)?
+}
+
+fn mono_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+fn push_f2(s: str, x: f32) -> str {
+    let out = s.clone()
+    out.push_f32(x, 2u8)
+    out
+}
+
+fn now_line(msg: str) -> str needs { std.sys.Clock } {
+    vox.log.vlog_line(msg.clone())
+}
+
+// ANE prewarm seam (vox.mm:716): shim resolves the weak transcribe symbol
+// via dlsym; false means absent and the caller runs a silent buffer.
+pub fn prewarm_ane(session: vox.transcribe_svc.SessionHandle, long_bucket: bool) -> bool needs { Prewarmer } {
+    Prewarmer.vox_prewarm_ane(vox.transcribe_svc.SessionHandle.raw_addr(session), long_bucket)
+}
+
+// Double-wake prewarm (vox.mm:709-733): force gate, ANE call, second call
+// on double wake, silent-run fallback. Returns elapsed ms for logging.
+pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool, force: bool, double_wake: bool, has_run: bool, last_run_ns: i64) -> i64 needs { vox.transcribe_svc.Transcribe, Prewarmer, std.sys.Clock } {
+    if !force && has_run {
+        let since = (mono_ns() - last_run_ns) / 1000000
+        if since < 900 {
+            return 0i64
+        }
+    }
+    let t0 = mono_ns()
+    let ok = prewarm_ane(session, long_bucket)
+    if ok && double_wake {
+        let _ = prewarm_ane(session, long_bucket)
+    }
+    if !ok {
+        if long_bucket {
+            vox.engine.silent_run(session, 80000, true)
+        } else {
+            vox.engine.silent_run(session, 24000, false)
+        }
+        // silent_run already tried the hook; a second silent buffer is the
+        // upstream transcribe_run fallback with timestamps=NONE.
+        if long_bucket {
+            vox.engine.silent_run(session, 80000, true)
+        } else {
+            vox.engine.silent_run(session, 24000, false)
+        }
+    }
+    (mono_ns() - t0) / 1000000
+}
+
+// --bench / --bench-cold parity (vox.mm:2802-2839): wav fail rc1 plain
+// line, model fail rc1 vlog line, success runs 3x and prints run lines.
+// Cold mode sleeps 3s then prewarms the matching bucket (double wake).
+// Config comes from load_config (slice1); VOX_MODEL_PATH/VOX_ANE_DIR env
+// overrides win when non-empty (test seam, slice2).
+fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, Prewarmer, std.Unsafe, std.mem.Arena, std.tasks.Tasks } {
+    try {
+        let loaded_wav = vox.wav.load_wav_16k(wav_path.clone())
+        let pcm_orig = match loaded_wav {
+            .Ok(v) => v.clone(),
+            .Err(_) => {
+                err_line("vox: failed to load wav $wav_path\n")?
+                return 1
+            },
+        }
+        let cfg = vox.config.load_config()
+        let model_path = std.sys.Env.var("VOX_MODEL_PATH") ?? cfg.model_path.clone()
+        let ane_dir = std.sys.Env.var("VOX_ANE_DIR") ?? cfg.ane_dir.clone()
+        let loaded = vox.engine.load(model_path.clone(), ane_dir)?
+        let engine = match loaded {
+            .Err(code) => {
+                let (h, m, sec, ms) = now_parts()?
+                err_line(bench_error_line(h, m, sec, ms, model_path, code))?
+                return 1
+            },
+            .Ok(e) => e,
+        }
+        let eng = engine
+        let has_run0 = true
+        let last_run0 = mono_ns()
+        let _ = has_run0
+        let _ = last_run0
+        loop (i: u64 = 1) {
+            if i > 3u64 { break }
+            if cold {
+                let slept = try std.tasks.sleep(std.time.millis(3000))
+                let _ = slept
+                let .Some(sess) = eng.session else { break }
+                let long_b = pcm_orig.len() > 70400
+                let _ = prewarm_sync(sess, long_b, true, true, true, mono_ns())
+            }
+            let t0 = mono_ns()
+            let res = vox.engine.run_once(mut eng, pcm_orig.clone(), cfg.vocabulary.clone())?
+            let wall_ms = ((mono_ns() - t0).to_f64()) / 1000000.0
+            let (raw, mel, enc, dec) = match res {
+                .Some(r) => (r.text.clone(), r.mel_ms, r.encode_ms, r.decode_ms),
+                .None => ("", 0.0f32, 0.0f32, 0.0f32),
+            }
+            let fin = vox.text.postprocess_text(raw.clone(), cfg)
+            let line: str = "run "
+            line.push_u64(i)
+            line.push(": wall=")
+            line.push_f64(wall_ms, 2u8)
+            line.push(" ms (mel=")
+            line = push_f2(line.clone(), mel)
+            line.push(" enc=")
+            line = push_f2(line.clone(), enc)
+            line.push(" dec=")
+            line = push_f2(line.clone(), dec)
+            line.push(") | raw=\"")
+            line.push(raw.clone())
+            line.push("\" | final=\"")
+            line.push(fin.clone())
+            line.push("\"\n")
+            let _w = try std.sys.Stdio.write_out(line.clone())
+            let _ = _w
+            continue(i + 1u64)
+        }
+        vox.engine.free(move eng)
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
+pub fn run_probe() -> u8 needs { VoxSys, Prewarmer, std.sys.Stdio, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let uid = std.ffi.CStr.from_str("BuiltInMicrophoneDevice")?
+
+    let tap_ok = VoxSys.vox_tap_install(0)
+    let probe_len: u64 = 0
+    let audio_code = VoxSys.vox_audio_probe(uid, 1, 3000, mut probe_len)
+    let audio_ok = audio_code == 1
+    let pcm0 = probe_len
+    let stopped = probe_len
+    let prewarm = Prewarmer.vox_prewarm_ane(0, false)
+    let synth = VoxSys.vox_is_synthetic(SYNTHETIC_TAG)
+    let buf: Vec<u8> = Vec.zeroed_u8(256)
+    let target = VoxSys.vox_detect_target(mut buf, 256)
+    let app_name = ""
+    let end: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= buf.len() {
+            break i
+        } else if buf[i] == 0 {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    if end > 0 {
+        let bytes: Vec<u8> = buf.clone()
+        app_name = std.bytes.to_str(bytes.view_of()[0..end])?
+    }
+    std.sys.Stdio.write_out("probe tap=$tap_ok audio=$audio_ok audio_code=$audio_code pcm0=$pcm0 stopped=$stopped prewarm_ane=$prewarm synthetic=$synth target=$target app=$app_name\n")?
+    let _ = tap_ok
+    let _ = audio_ok
+    0
+}
+
+
+pub fn peek_state(state: u64) -> (bool, bool, u32, u32) needs { std.mem.Arena } {
+    // (recording, hud_recording_mode, hud_mode, session_id_lo) for asserts.
+    let taken = std.hot.try_box_take<vox.controller.CtrlState>(state)
+    let .Some(v) = taken else { return (false, false, 999u32, 999u32) }
+    let rec = v.recording
+    let hud_mode = v.hud.mode
+    let hudmode_field = v.hud_mode
+    let sid_lo = v.session_id.to_u32()
+    let back = std.hot.try_box_put(state, move v)
+    let _pb = vox.controller.consume_back(move back)
+    (rec, hud_mode == 1u32, hudmode_field, sid_lo)
+}
+
+pub fn peek_hud_opacity(state: u64) -> f32 needs { std.mem.Arena } {
+    let taken = std.hot.try_box_take<vox.controller.CtrlState>(state)
+    let .Some(v) = taken else { return -1.0 }
+    let op = v.hud.opacity
+    let back = std.hot.try_box_put(state, move v)
+    let _pb = vox.controller.consume_back(move back)
+    op
+}
+
+// Live-seam proof: drives the REAL shim trampoline entry
+// vox_tap_trampoline_for_test (which calls the Blood vox_tap_event
+// export exactly like event_tap_cb) with Fn-down/Fn-up synthetics, plus
+// a HUD tick through vox_hud_tick_once. No Accessibility trust needed
+// for the trampoline path; real tap install remains permission-gated.
+// Also forks+joins the engine worker against an empty engine to prove
+// the fork shape used by the GUI path.
+pub fn run_probe2() -> u8 needs { VoxSys, Prewarmer, std.sys.Stdio, std.mem.Arena, std.sys.Clock, std.tasks.Tasks, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cfg = vox.config.load_config()
+    let st = vox.controller.fresh_state(cfg)
+    let raw = std.hot.try_box_new_shared(move st)
+    let handle: u64 = match raw {
+        .Ok(h) => h,
+        .Err(st2) => {
+            let _c = vox.controller.consume_back(.Some(st2))
+            std.sys.Stdio.write_out("probe2 box_new_shared FAILED\n")?
+            return 9u8
+        },
+    }
+    // Worker-fork proof (empty engine; proves fork+join shape, not inference).
+    // Single fork level here too (worker_loop would double-fork).
+    let hist_dir = vox.config.history_dir()
+    let hist_path = vox.config.history_file_path()
+    let wr: u8 = scope {
+        let empty_eng = vox.engine.Engine { model: .None, session: .None }
+        let tk = fork {
+            provide { std.mem.Arena } {
+                let eng_local = empty_eng
+                vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+            }
+        }
+        let _ = vox.controller.teardown(handle)
+        let joined = std.tasks.Task.join_ok(move tk)
+        let _j = joined
+        0u8
+    }
+    let ev_down = TapEvent { typ: 12u32, keycode: 63i64, flags: 8388608u64, tagged: 0u8, _pad: [0u8; 7] }
+    let ev_up = TapEvent { typ: 12u32, keycode: 63i64, flags: 0u64, tagged: 0u8, _pad: [0u8; 7] }
+    let a1 = VoxSys.vox_tap_trampoline_for_test(mut ev_down, handle)
+    let (rec1, hudrec1, _hm1, _sid1) = peek_state(handle)
+    let a2 = VoxSys.vox_tap_trampoline_for_test(mut ev_up, handle)
+    let (rec2, _hudrec2, _hm2, _sid2) = peek_state(handle)
+    let alive = VoxSys.vox_hud_tick_once(handle)
+    let op = peek_hud_opacity(handle)
+    let tap_install_note = VoxSys.vox_tap_install(handle)
+    std.sys.Stdio.write_out("probe2 worker=$wr tramp_down=$a1 rec_after_down=$rec1 hud_rec=$hudrec1 tramp_up=$a2 rec_after_up=$rec2 hud_tick_alive=$alive hud_opacity=$op tap_install=$tap_install_note\n")?
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+    provide { std.sys.Clock.Live } {
+    provide { std.Unsafe } {
+    provide { VoxSys } {
+    provide { Prewarmer } {
+    provide { vox.transcribe_svc.Transcribe } {
+    provide { vox.transcribe_svc.EnvSet } {
+    provide { std.mem.Arena } {
+    provide { std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.len() == 0u64 {
-            std.sys.Stdio.eprintln("vox-blood: GUI not yet wired")
-            return 2u8
-        }
-        let a0 = args.get_cloned(0u64) ?? ""
-        if a0 == "--history" {
-            let arg2: Option<str> = if args.len() >= 2u64 { args.get_cloned(1u64) } else { .None }
-            let want = history_count(arg2)
-            let items = vox.history.load_recent_history(want)
-            let idx: u64 = 0u64
-            for item in items {
-                idx += 1u64
-                let line: str = ""
-                line.push_u64(idx)
-                line.push(". ")
-                line.push(item.clone())
-                line.push("\n")
-                let _w = try std.sys.Stdio.write_out(line.clone())
-                let _ = _w
+        if args.len() > 0u64 {
+            let a0 = args.get_cloned(0u64) ?? ""
+            if a0 == "--history" {
+                let arg2: Option<str> = if args.len() >= 2u64 { args.get_cloned(1u64) } else { .None }
+                let want = history_count(arg2)
+                let items = vox.history.load_recent_history(want)
+                let idx: u64 = 0u64
+                for item in items {
+                    idx += 1u64
+                    let line: str = ""
+                    line.push_u64(idx)
+                    line.push(". ")
+                    line.push(item.clone())
+                    line.push("\n")
+                    let _w = try std.sys.Stdio.write_out(line.clone())
+                    let _ = _w
+                }
+                return 0u8
             }
-            return 0u8
-        }
-        if (a0 == "--bench" || a0 == "--bench-cold") && args.len() >= 2u64 {
-            let path = args.get_cloned(1u64) ?? ""
-            let loaded = vox.wav.load_wav_16k(path.clone())
-            match loaded {
-                .Ok(_samples) => {
-                    std.sys.Stdio.eprintln("vox-blood: inference not yet wired (slice 2)")
-                    return 1u8
-                },
-                .Err(_) => {
-                    let msg: str = "vox: failed to load wav "
-                    msg.push(path.clone())
-                    std.sys.Stdio.eprintln(msg.clone())
-                    return 1u8
-                },
+            if a0 == "--bench" || a0 == "--bench-cold" {
+                if args.len() >= 2u64 {
+                    let path = args.get_cloned(1u64) ?? ""
+                    return bench(path.clone(), a0 == "--bench-cold")
+                }
+                return 1u8
+            }
+            if a0 == "--shim-probe" {
+                return try { run_probe()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
+            if a0 == "--shim-probe2" {
+                return try { run_probe2()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
             }
         }
-        std.sys.Stdio.eprintln("vox-blood: GUI not yet wired")
-        return 2u8
+        // GUI path: build controller state, hand the opaque handle to the
+        // shim (accessory app + [app run]). Blocks until quit. The engine
+        // worker is forked BEFORE the blocking run (probe3-verified: a
+        // PoolTasks fork survives while the main Blood thread blocks in a
+        // C call simulating [app run]); main owns the scope+join and must
+        // NOT return until vox_app_run returns. Single fork level: main
+        // forks worker_body directly (worker_loop's internal fork+join
+        // would double-fork and trips worker_violation).
+        let cfg = vox.config.load_config()
+        let st = vox.controller.fresh_state(cfg.clone())
+        let raw = std.hot.try_box_new_shared(move st)
+        match raw {
+            .Ok(handle) => {
+                let _ = vox.controller.wire_after_box(handle)
+                let eng_load = try { vox.engine.load(cfg.model_path.clone(), cfg.ane_dir.clone())? } catch { std.Malformed { .. } => Result<vox.engine.Engine, i32>.Err(3) }
+                let engine = match eng_load {
+                    .Ok(e) => e,
+                    .Err(_code) => vox.engine.Engine { model: .None, session: .None },
+                }
+                let hist_dir = vox.config.history_dir()
+                let hist_path = vox.config.history_file_path()
+                let out: u8 = scope {
+                    let tk = fork {
+                        provide { std.mem.Arena } {
+                            let eng_local = engine
+                            vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+                        }
+                    }
+                    let rc = VoxSys.vox_app_run(handle)
+                    let _ = vox.controller.teardown(handle)
+                    let joined = std.tasks.Task.join_ok(move tk)
+                    let _j = joined
+                    if rc == 0 { 0u8 } else { 1u8 }
+                }
+                out
+            },
+            .Err(st) => {
+                let _code = vox.controller.consume_back(.Some(st))
+                1u8
+            },
+        }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
     }
 }

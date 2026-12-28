@@ -82,6 +82,14 @@ pub fn append_history(app: str, raw: str, text: str, audio_ms: i64, infer_ms: i6
     append_history_at(dir, path, app.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms, ts_ms)
 }
 
+// Fork-safe variant: paths precomputed by the caller (needs Env once on
+// the parent thread) so worker tasks never reach std.sys.Env, which the
+// checker treats as a non-shareable extern in forks (PR4b probe3b).
+pub fn append_history_precomputed(dir: str, path: str, app: str, raw: str, text: str, audio_ms: i64, infer_ms: i64, total_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ts_ms = std.sys.Clock.wall().ns / 1000000i64
+    append_history_at(dir, path, app.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms, ts_ms)
+}
+
 fn extract_text(line: str) -> Option<str> {
     let root = std.json.Value.parse(line.clone()) catch { std.json.Bad { .. } => return Option.None }
     if !root.is_object() {

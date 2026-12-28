@@ -1,0 +1,163 @@
+namespace vox.tap_tests
+
+fn ev(typ: u32, kc: i64, flags: u64, tagged: u8) -> vox.tap.TapEvent {
+    vox.tap.TapEvent { typ: typ, keycode: kc, flags: flags, tagged: tagged }
+}
+
+fn ms(n: i64) -> i64 {
+    n * 1000000
+}
+
+test "tagged synthetic events always pass" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608, 1), ms(1000))
+    assert d1.action == 0
+    assert !s1.recording
+    let (s2, d2) = vox.tap.tap_step(vox.tap.fresh(true), ev(10, 9, 655360, 1), ms(1000))
+    assert d2.action == 0
+    assert !d2.begin
+    let _ = s2
+}
+
+test "opt shift v pastes last and swallows" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(10, 9, 655360, 0), ms(1000))
+    assert d1.action == 2
+    assert !s1.recording
+    // Cmd held blocks paste-last (vox.mm:2032-2033).
+    let (_s2, d2) = vox.tap.tap_step(vox.tap.fresh(true), ev(10, 9, 1703936, 0), ms(1000))
+    assert d2.action == 0
+    assert d2.action != 2
+}
+
+test "esc cancels recording and swallows" {
+    let st = vox.tap.fresh(true)
+    st.recording = true
+    st.rec_started_ns = ms(1000)
+    let (s1, d1) = vox.tap.tap_step(st, ev(10, 53, 0, 0), ms(5000))
+    assert d1.end
+    assert !d1.end_commit
+    assert d1.action == 1
+    assert d1.reason == "esc"
+    assert !s1.recording
+}
+
+test "other key within 300ms aborts unlocked recording" {
+    let st = vox.tap.fresh(true)
+    st.recording = true
+    st.rec_started_ns = ms(1000)
+    let (s1, d1) = vox.tap.tap_step(st, ev(10, 51, 0, 0), ms(1299))
+    assert d1.end
+    assert !d1.end_commit
+    assert d1.reason == "fn_chord_key"
+    assert !s1.recording
+    // At 300ms the chord window has expired: key passes, session lives.
+    let (s2, d2) = vox.tap.tap_step(st, ev(10, 51, 0, 0), ms(1300))
+    assert !d2.end
+    assert d2.action == 0
+    assert s2.recording
+}
+
+test "fn down begins unlocked session" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608, 0), ms(1000))
+    assert d1.begin
+    assert !d1.begin_locked
+    assert s1.recording
+    assert !s1.locked
+    assert s1.rec_started_ns == ms(1000)
+    // Right Fn keycode 179 behaves the same.
+    let (_s2, d2) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 179, 8388608, 0), ms(1000))
+    assert d2.begin
+}
+
+test "fn down with other mods only marks fn down" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608 + 1048576, 0), ms(1000))
+    assert s1.fn_down
+    assert !d1.begin
+    assert !s1.recording
+    assert d1.action == 0
+}
+
+test "double tap within 350ms locks" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608, 0), ms(1000))
+    assert d1.begin
+    assert !d1.begin_locked
+    // Short release at 100ms arms the second tap (double_tap_lock on).
+    let (s2, d2) = vox.tap.tap_step(s1, ev(12, 63, 0, 0), ms(1100))
+    assert d2.end
+    assert !d2.end_commit
+    assert d2.reason == "short_tap"
+    assert s2.has_last_tap
+    // Second Fn-down 249ms later (349ms gap) locks.
+    let (s3, d3) = vox.tap.tap_step(s2, ev(12, 63, 8388608, 0), ms(1449))
+    assert d3.begin
+    assert d3.begin_locked
+    assert s3.locked
+    // Locked sessions ignore Fn-up (no end decision).
+    let (_s4, d4) = vox.tap.tap_step(s3, ev(12, 63, 0, 0), ms(9000))
+    assert !d4.end
+}
+
+test "tap gap at 350ms does not lock" {
+    let (s1, _d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608, 0), ms(1000))
+    let (s2, _d2) = vox.tap.tap_step(s1, ev(12, 63, 0, 0), ms(1100))
+    let (_s3, d3) = vox.tap.tap_step(s2, ev(12, 63, 8388608, 0), ms(1450))
+    assert d3.begin
+    assert !d3.begin_locked
+}
+
+test "short tap at 160ms commits when double tap disabled" {
+    let (s1, _d1) = vox.tap.tap_step(vox.tap.fresh(false), ev(12, 63, 8388608, 0), ms(1000))
+    let (s2, d2) = vox.tap.tap_step(s1, ev(12, 63, 0, 0), ms(1100))
+    assert d2.end
+    assert d2.end_commit
+    assert d2.reason == "fn_up"
+    assert !s2.recording
+    assert !s2.has_last_tap
+}
+
+test "hold past 160ms commits on fn up" {
+    let (s1, _d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(12, 63, 8388608, 0), ms(1000))
+    let (_s2, d2) = vox.tap.tap_step(s1, ev(12, 63, 0, 0), ms(1160))
+    assert d2.end
+    assert d2.end_commit
+    assert d2.reason == "fn_up"
+}
+
+test "locked session ends on next fn tap" {
+    let st = vox.tap.fresh(true)
+    st.fn_down = false
+    st.recording = true
+    st.locked = true
+    st.rec_started_ns = ms(1000)
+    let (s1, d1) = vox.tap.tap_step(st, ev(12, 63, 8388608, 0), ms(5000))
+    assert d1.end
+    assert d1.end_commit
+    assert d1.reason == "unlock_tap"
+    assert !s1.recording
+}
+
+test "fn chord mod within 300ms cancels" {
+    let st = vox.tap.fresh(true)
+    st.fn_down = true
+    st.recording = true
+    st.rec_started_ns = ms(1000)
+    let (s1, d1) = vox.tap.tap_step(st, ev(12, 63, 8388608 + 1048576, 0), ms(1100))
+    assert d1.end
+    assert !d1.end_commit
+    assert d1.reason == "fn_chord_mod"
+    assert !s1.recording
+    // Past 300ms the same chord is ignored.
+    let (_s2, d2) = vox.tap.tap_step(st, ev(12, 63, 8388608 + 1048576, 0), ms(1300))
+    assert !d2.end
+    assert d2.action == 0
+}
+
+test "unrelated events pass untouched" {
+    let (s1, d1) = vox.tap.tap_step(vox.tap.fresh(true), ev(10, 0, 0, 0), ms(1000))
+    assert d1.action == 0
+    assert !d1.begin
+    assert !d1.end
+    assert !s1.recording
+    let (_s2, d2) = vox.tap.tap_step(vox.tap.fresh(true), ev(11, 63, 8388608, 0), ms(1000))
+    assert d2.action == 0
+    assert !d2.begin
+}

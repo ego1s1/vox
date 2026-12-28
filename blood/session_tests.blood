@@ -1,0 +1,65 @@
+namespace vox.session_tests
+
+test "peak abs finds max magnitude" {
+    assert vox.session.peak_abs([0.1, -0.9, 0.3]) == 0.9
+    assert vox.session.peak_abs([]) == 0.0
+    assert vox.session.peak_abs([-2.0]) == 2.0
+}
+
+test "pcm gate drops short or silent captures" {
+    assert vox.session.pcm_dropped(799, 1.0)
+    assert vox.session.pcm_dropped(800, 0.0004)
+    assert vox.session.pcm_dropped(0, 0.0)
+    assert !vox.session.pcm_dropped(800, 0.0005)
+    assert !vox.session.pcm_dropped(16000, 0.5)
+}
+
+test "settled requires voice plus trailing samples" {
+    assert vox.session.live_settled(1000, 2920)
+    assert vox.session.live_settled(1000, 5000)
+    assert !vox.session.live_settled(1000, 2919)
+    assert !vox.session.live_settled(0, 99999)
+}
+
+test "reuse predicate covers every conjunct" {
+    assert vox.session.reuse_live(7, 7, true, false, 500, 1000)
+    assert !vox.session.reuse_live(7, 8, true, false, 500, 1000)
+    assert !vox.session.reuse_live(7, 7, false, false, 500, 1000)
+    assert !vox.session.reuse_live(7, 7, true, true, 500, 1000)
+    assert !vox.session.reuse_live(7, 7, true, false, 0, 1000)
+    assert !vox.session.reuse_live(7, 7, true, false, 1001, 1000)
+    assert vox.session.reuse_live(7, 7, true, false, 1000, 1000)
+}
+
+test "live buckets and cadence tables" {
+    assert vox.session.live_is_metal(177601, 0)
+    assert vox.session.live_is_metal(0, 11001)
+    assert !vox.session.live_is_metal(177600, 11000)
+    assert vox.session.live_is_long(false, 70401, 0)
+    assert vox.session.live_is_long(false, 0, 4301)
+    assert !vox.session.live_is_long(true, 999999, 99999)
+    assert !vox.session.live_is_long(false, 70400, 4300)
+    assert vox.session.live_period_ms(true, true) == 550
+    assert vox.session.live_period_ms(false, true) == 180
+    assert vox.session.live_period_ms(false, false) == 80
+    assert vox.session.live_min_delta(true, false) == 6400
+    assert vox.session.live_min_delta(false, true) == 2880
+    assert vox.session.live_min_delta(false, false) == 1440
+}
+
+test "session ids increment from zero" {
+    assert vox.session.next_sid(0) == 1
+    assert vox.session.next_sid(41) == 42
+}
+
+test "recent list is newest first capped at eight" {
+    let r1 = vox.session.push_recent(["a", "b"], "new")
+    assert r1.len() == 3u64
+    assert (r1.get_cloned(0) ?? "") == "new"
+    assert (r1.get_cloned(1) ?? "") == "a"
+    assert (r1.get_cloned(2) ?? "") == "b"
+    let big: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8"]
+    let r2 = vox.session.push_recent(big, "new")
+    assert r2.len() == 8u64
+    assert (r2.get_cloned(7) ?? "") == "7"
+}

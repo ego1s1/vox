@@ -28,3 +28,35 @@ test "vlog prefix format" {
     let shifted = vox.log.format_vlog_prefix(0i64, 3600i64)
     assert shifted == "01:00:00.000 vox: "
 }
+
+test "TapEvent repr(C) layout" {
+    assert std.mem.size_of<vox.TapEvent>() == 32
+    assert std.mem.align_of<vox.TapEvent>() == 8
+    let ev = vox.TapEvent { typ: 10, keycode: 63, flags: 0, tagged: 0, _pad: [0; 7] }
+    assert ev.typ == 10
+    assert ev.keycode == 63
+    assert ev.tagged == 0
+    ev.keycode = 9
+    assert ev.keycode == 9
+}
+
+test "HudSnap repr(C) layout" {
+    assert std.mem.size_of<vox.HudSnap>() == 56
+    assert std.mem.align_of<vox.HudSnap>() == 4
+    let snap = vox.HudSnap { mode: 1, bands: [0.0; 9], level: 0.5, locked: true, _pad0: [0; 3], text: [0; 8] }
+    assert snap.mode == 1
+    assert snap.level == 0.5
+    assert snap.locked == true
+}
+
+test "VoxHudState repr(C) layout" {
+    assert std.mem.size_of<vox.VoxHudState>() == 152
+    assert std.mem.align_of<vox.VoxHudState>() == 4
+    let st = vox.VoxHudState { bar_pos: [0.0; 9], bar_vel: [0.0; 9], scale: 1.0, scale_vel: 0.0, opacity: 0.0, rim_flash: 0.0, aura: 0.0, phase: 0.0, check_prog: 0.0, pill_w: 116.0, pill_w_vel: 0.0, pill_h: 34.0, pill_h_vel: 0.0, text_alpha: 0.0, text_pulse: 0.0, scroll_y: 0.0, scroll_vel: 0.0, measured_text_h: 0.0, peak_text_h: 0.0, has_live_text: false, _pad0: [0; 3], mode: 1, locked: false, _pad1: [0; 3] }
+    assert st.mode == 1u32
+    assert st.pill_w == 116.0
+}
+
+test "synthetic tag value" {
+    assert vox.SYNTHETIC_TAG == 1448040497
+}
