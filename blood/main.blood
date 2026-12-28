@@ -1,0 +1,80 @@
+namespace vox
+
+
+pub fn atoi_like(s: str) -> i64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 11u8 || s.byte(i) == 12u8 || s.byte(i) == 13u8) {
+        i += 1u64
+    }
+    let neg = false
+    if i < n && s.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    } else if i < n && s.byte(i) == 43u8 {
+        i += 1u64
+    }
+    let val: i64 = 0i64
+    let any = false
+    while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        any = true
+        val = val * 10i64 + (s.byte(i).to_i64() - 48i64)
+        i += 1u64
+    }
+    if !any {
+        return 0i64
+    }
+    if neg { -val } else { val }
+}
+
+pub fn history_count(arg2: Option<str>) -> u64 {
+    let s = arg2 ?? return 10u64
+    let v = atoi_like(s.clone())
+    if v < 1i64 { 1u64 } else { v.to_u64() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln("vox-blood: GUI not yet wired")
+            return 2u8
+        }
+        let a0 = args.get_cloned(0u64) ?? ""
+        if a0 == "--history" {
+            let arg2: Option<str> = if args.len() >= 2u64 { args.get_cloned(1u64) } else { .None }
+            let want = history_count(arg2)
+            let items = vox.history.load_recent_history(want)
+            let idx: u64 = 0u64
+            for item in items {
+                idx += 1u64
+                let line: str = ""
+                line.push_u64(idx)
+                line.push(". ")
+                line.push(item.clone())
+                line.push("\n")
+                let _w = try std.sys.Stdio.write_out(line.clone())
+                let _ = _w
+            }
+            return 0u8
+        }
+        if (a0 == "--bench" || a0 == "--bench-cold") && args.len() >= 2u64 {
+            let path = args.get_cloned(1u64) ?? ""
+            let loaded = vox.wav.load_wav_16k(path.clone())
+            match loaded {
+                .Ok(_samples) => {
+                    std.sys.Stdio.eprintln("vox-blood: inference not yet wired (slice 2)")
+                    return 1u8
+                },
+                .Err(_) => {
+                    let msg: str = "vox: failed to load wav "
+                    msg.push(path.clone())
+                    std.sys.Stdio.eprintln(msg.clone())
+                    return 1u8
+                },
+            }
+        }
+        std.sys.Stdio.eprintln("vox-blood: GUI not yet wired")
+        return 2u8
+    }
+}

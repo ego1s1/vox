@@ -118,3 +118,6 @@ release: vox.mm Info.plist AppIcon.icns $(LIBS)
 
 clean:
 	rm -rf "$(APP)" dist
+
+blood-core:
+	cd blood && blood check && blood test && blood lint

@@ -1,0 +1,317 @@
+namespace vox.config
+
+pub struct Config {
+    pub model_path: str
+    pub ane_dir: str
+    pub mic_uid: str
+    pub minimal_punctuation: bool
+    pub lowercase: bool
+    pub clean_fillers: bool
+    pub sounds: bool
+    pub sound_volume: f32
+    pub double_tap_lock: bool
+    pub live_transcript: bool
+    pub show_menu_bar: bool
+    pub vocabulary: Vec<str>
+    pub replacements: Vec<(str, str)>
+}
+
+pub fn expand_tilde(p: str) -> str needs { std.sys.Env } {
+    if p.len() > 0 && p.byte(0) == 126u8 {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() {
+            let rest: str = if p.len() > 1 { p[1..].clone() } else { "" }
+            let out = home.clone()
+            out.push(rest)
+            return out
+        }
+    }
+    p.clone()
+}
+
+fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = loop (i: u64 = 0) {
+        if i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 13u8 || s.byte(i) == 10u8) {
+            continue(i + 1)
+        } else {
+            break i
+        }
+    }
+    let b: u64 = loop (j: u64 = n) {
+        if j > a && (s.byte(j - 1) == 32u8 || s.byte(j - 1) == 9u8 || s.byte(j - 1) == 13u8 || s.byte(j - 1) == 10u8) {
+            continue(j - 1)
+        } else {
+            break j
+        }
+    }
+    if b > a { s[a..b].clone() } else { "" }
+}
+
+pub fn defaults() -> Config needs { std.sys.Env } {
+    Config {
+        model_path: expand_tilde("~/.local/share/vox/models/parakeet-unified-en-0.6b-Q8_0.gguf"),
+        ane_dir: expand_tilde("~/.local/share/vox/models/parakeet-unified-en-0.6b.ane"),
+        mic_uid: "BuiltInMicrophoneDevice",
+        minimal_punctuation: true,
+        lowercase: true,
+        clean_fillers: true,
+        sounds: true,
+        sound_volume: 0.35,
+        double_tap_lock: true,
+        live_transcript: true,
+        show_menu_bar: false,
+        vocabulary: [],
+        replacements: [],
+    }
+}
+
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    expand_tilde("~/.config/vox/config.json")
+}
+
+pub fn history_file_path() -> str needs { std.sys.Env } {
+    expand_tilde("~/.local/share/vox/history.ndjson")
+}
+
+pub fn history_dir() -> str needs { std.sys.Env } {
+    expand_tilde("~/.local/share/vox")
+}
+
+fn get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got = v.get(key) catch { std.NotFound { .. } => return Option.None }
+    .Some(got)
+}
+
+fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    let f = get_field(v, key) ?? return .None
+    f.as_str()
+}
+
+fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let f = get_field(v, key) ?? return .None
+    f.as_bool()
+}
+
+fn get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let f = get_field(v, key) ?? return .None
+    f.as_f64()
+}
+
+fn apply_loaded(move cfg: Config, root: std.json.Value) -> Config needs { std.sys.Env } {
+    let out = Config { ..cfg }
+    let v_model = get_str(root, "model")
+    if v_model is .Some(s) {
+        out.model_path = expand_tilde(s)
+    }
+    let v_ane = get_str(root, "ane_dir")
+    if v_ane is .Some(s) {
+        out.ane_dir = expand_tilde(s)
+    }
+    let v_mic = get_str(root, "mic_uid")
+    if v_mic is .Some(s) {
+        out.mic_uid = s
+    }
+    let v_minp = get_bool(root, "minimal_punctuation")
+    if v_minp is .Some(b) {
+        out.minimal_punctuation = b
+    }
+    let v_lower = get_bool(root, "lowercase")
+    if v_lower is .Some(b) {
+        out.lowercase = b
+    }
+    let v_clean = get_bool(root, "clean_fillers")
+    if v_clean is .Some(b) {
+        out.clean_fillers = b
+    }
+    let v_sounds = get_bool(root, "sounds")
+    if v_sounds is .Some(b) {
+        out.sounds = b
+    }
+    let v_vol = get_f64(root, "sound_volume")
+    if v_vol is .Some(n) {
+        out.sound_volume = n.to_f32()
+    }
+    let v_dbl = get_bool(root, "double_tap_lock")
+    if v_dbl is .Some(b) {
+        out.double_tap_lock = b
+    }
+    let v_live = get_bool(root, "live_transcript")
+    if v_live is .Some(b) {
+        out.live_transcript = b
+    }
+    let v_menu = get_bool(root, "show_menu_bar")
+    if v_menu is .Some(b) {
+        out.show_menu_bar = b
+    }
+    let v_vocab = get_field(root, "vocabulary")
+    if v_vocab is .Some(vocab) {
+        if vocab.is_array() {
+            let terms: Vec<str> = []
+            let count = vocab.len()
+            loop (i: u64 = 0) {
+                if i >= count {
+                    break
+                }
+                let item = vocab.at(i) catch { std.NotFound { .. } => continue(i + 1) }
+                let item_s = item.as_str()
+                if item_s is .Some(s) {
+                    let term = trim_ws(s)
+                    if !term.is_empty() {
+                        terms.push(term)
+                    }
+                }
+                continue(i + 1)
+            }
+            out.vocabulary = terms
+        }
+    }
+    let v_reps = get_field(root, "replacements")
+    if v_reps is .Some(reps) {
+        if reps.is_object() {
+            let list: Vec<(str, str)> = []
+            match reps {
+                .Object { keys, values } => {
+                    let ks = std.buf.view_of(keys)
+                    let vs = std.buf.view_of(values)
+                    let count = ks.len()
+                    loop (i: u64 = 0) {
+                        if i >= count {
+                            break
+                        }
+                        let k = ks[i].clone()
+                        let val_opt: Option<str> = if i < vs.len() { vs[i].as_str() } else { Option.None }
+                        if val_opt is .Some(vv) {
+                            let k2 = trim_ws(k)
+                            let v2 = trim_ws(vv)
+                            if !k2.is_empty() {
+                                list.push((k2, v2))
+                            }
+                        }
+                        continue(i + 1)
+                    }
+                },
+                _ => {},
+            }
+            out.replacements = list
+        }
+    }
+    out
+}
+
+pub fn load_config_from(text: str) -> Config needs { std.sys.Env } {
+    let cfg = defaults()
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return cfg }
+    if !root.is_object() {
+        return cfg
+    }
+    apply_loaded(move cfg, root)
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let cfg = defaults()
+    let path = config_file_path()
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = text_opt ?? return cfg
+    load_config_from(text)
+}
+
+pub fn save_config_toggles(cfg: Config) needs { std.sys.Env, std.sys.Fs } {
+    let path = config_file_path()
+    let existing: Option<str> = try std.sys.Fs.read_text(path.clone())
+    let root: std.json.Value = std.json.object().finish()
+    if existing is .Some(text) {
+        let parsed = try std.json.Value.parse(text)
+        if parsed is .Ok(obj) {
+            if obj.is_object() {
+                root = obj
+            }
+        }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match root {
+        .Object { keys: ks, values: vs } => {
+            let kview = std.buf.view_of(ks)
+            let vview = std.buf.view_of(vs)
+            let count = kview.len()
+            let n = if vview.len() < count { vview.len() } else { count }
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                keys.push(kview[i].clone())
+                values.push(vview[i].clone())
+                continue(i + 1)
+            }
+        },
+        _ => {},
+    }
+    set_toggle(mut keys, mut values, "minimal_punctuation", std.json.Value.Bool { value: cfg.minimal_punctuation })
+    set_toggle(mut keys, mut values, "lowercase", std.json.Value.Bool { value: cfg.lowercase })
+    set_toggle(mut keys, mut values, "clean_fillers", std.json.Value.Bool { value: cfg.clean_fillers })
+    set_toggle(mut keys, mut values, "sounds", std.json.Value.Bool { value: cfg.sounds })
+    set_toggle(mut keys, mut values, "live_transcript", std.json.Value.Bool { value: cfg.live_transcript })
+    let sorted_keys: Vec<str> = []
+    let sorted_vals: Vec<std.json.Value> = []
+    let pairs: Vec<(str, u64)> = []
+    loop (i: u64 = 0) {
+        if i >= keys.len() {
+            break
+        }
+        let k = keys.get_cloned(i) ?? ""
+        pairs.push((k, i))
+        continue(i + 1)
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    loop (j: u64 = 0) {
+        if j >= pairs.len() {
+            break
+        }
+        let p = pairs.get_cloned(j) ?? ("", 0u64)
+        let k = keys.get_cloned(p.1) ?? ""
+        let v = values.get_cloned(p.1) ?? std.json.Value.Null
+        sorted_keys.push(k)
+        sorted_vals.push(v)
+        continue(j + 1)
+    }
+    let b = std.json.object()
+    loop (j: u64 = 0) {
+        if j >= sorted_keys.len() {
+            break
+        }
+        let k = sorted_keys.get_cloned(j) ?? ""
+        let v = sorted_vals.get_cloned(j) ?? std.json.Value.Null
+        b.push(k, v)
+        continue(j + 1)
+    }
+    let obj = b.finish()
+    let out_text = std.json.encode_pretty_with(obj, std.json.PrettyOptions { indent: 2u64 })
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        let _r = try std.sys.Fs.make_dir_all(dir)
+        let _ = _r
+    }
+    let _w = try std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(out_text))
+    let _ = _w
+}
+
+fn set_toggle(mut keys: Vec<str>, mut values: Vec<std.json.Value>, key: str, move val: std.json.Value) {
+    let n = keys.len()
+    let idx: Option<u64> = loop (i: u64 = 0) {
+        if i >= n {
+            break .None
+        }
+        let k = keys.get_cloned(i) ?? ""
+        if k == key {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+    if idx is .Some(i) {
+        values.items.set(i, move val)
+    } else {
+        keys.push(key.clone())
+        values.push(move val)
+    }
+}

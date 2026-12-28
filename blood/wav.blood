@@ -1,0 +1,124 @@
+namespace vox.wav
+
+pub struct WavError {
+    pub kind: str
+}
+
+fn u16le(d: Vec<u8>, o: u64) -> u16 {
+    let a = d.get_cloned(o) ?? 0u8
+    let b = d.get_cloned(o + 1u64) ?? 0u8
+    a.to_u16() | (b.to_u16() << 8u16)
+}
+
+fn u32le(d: Vec<u8>, o: u64) -> u32 {
+    let a = d.get_cloned(o) ?? 0u8
+    let b = d.get_cloned(o + 1u64) ?? 0u8
+    let c = d.get_cloned(o + 2u64) ?? 0u8
+    let e = d.get_cloned(o + 3u64) ?? 0u8
+    a.to_u32() | (b.to_u32() << 8u32) | (c.to_u32() << 16u32) | (e.to_u32() << 24u32)
+}
+
+fn tag_eq(d: Vec<u8>, o: u64, want: str) -> bool {
+    if o + 4u64 > d.len() {
+        return false
+    }
+    let wb = std.bytes.of_str(want)
+    let ok = true
+    loop (i: u64 = 0) {
+        if i >= 4u64 {
+            break
+        }
+        let got = d.get_cloned(o + i) ?? 0u8
+        let exp = wb.get_cloned(i) ?? 0u8
+        if got != exp {
+            ok = false
+            break
+        }
+        continue(i + 1u64)
+    }
+    ok
+}
+
+pub fn parse_wav(d: Vec<u8>) -> Result<Vec<f32>, WavError> {
+    if d.len() < 44u64 || !tag_eq(d, 0u64, "RIFF") {
+        return .Err(WavError { kind: "bad_riff" })
+    }
+    let fmt: u16 = 0u16
+    let ch: u16 = 0u16
+    let bits: u16 = 0u16
+    let sr: u32 = 0u32
+    let pcm_at: u64 = 0u64
+    let pcm_sz: u64 = 0u64
+    let have_pcm = false
+    let off: u64 = 12u64
+    loop {
+        if off + 8u64 > d.len() {
+            break
+        }
+        let sz: u64 = u32le(d, off + 4u64).to_u64()
+        let pay = off + 8u64
+        if pay + sz > d.len() {
+            sz = d.len() - pay
+        }
+        if tag_eq(d, off, "fmt ") && sz >= 16u64 {
+            fmt = u16le(d, pay)
+            ch = u16le(d, pay + 2u64)
+            sr = u32le(d, pay + 4u64)
+            bits = u16le(d, pay + 14u64)
+        } else if tag_eq(d, off, "data") {
+            pcm_at = pay
+            pcm_sz = sz
+            have_pcm = true
+            break
+        }
+        off = pay + sz + (sz & 1u64)
+    }
+    if !have_pcm || ch == 0u16 || sr == 0u32 {
+        return .Err(WavError { kind: "missing_fmt_or_data" })
+    }
+    let bps: u64 = (bits / 8u16).to_u64()
+    let chu: u64 = ch.to_u64()
+    let denom = bps * chu
+    if denom == 0u64 {
+        let empty: Vec<f32> = []
+        return .Ok(empty)
+    }
+    let frames = pcm_sz / denom
+    let out: Vec<f32> = []
+    loop (i: u64 = 0) {
+        if i >= frames {
+            break
+        }
+        let acc: f32 = 0.0f32
+        loop (c: u64 = 0) {
+            if c >= chu {
+                break
+            }
+            let p = pcm_at + (i * chu + c) * bps
+            if fmt == 3u16 && bits == 32u16 {
+                let b0 = (d.get_cloned(p) ?? 0u8).to_u32()
+                let b1 = (d.get_cloned(p + 1u64) ?? 0u8).to_u32()
+                let b2 = (d.get_cloned(p + 2u64) ?? 0u8).to_u32()
+                let b3 = (d.get_cloned(p + 3u64) ?? 0u8).to_u32()
+                let bits32 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+                acc += f32.from_bits(bits32)
+            } else if fmt == 1u16 && bits == 16u16 {
+                let lo = (d.get_cloned(p) ?? 0u8).to_u32()
+                let hi = (d.get_cloned(p + 1u64) ?? 0u8).to_u32()
+                let raw = lo | (hi << 8u32)
+                let signed: i64 = if raw >= 32768u32 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+                acc += signed.to_f32() / 32768.0f32
+            }
+            continue(c + 1u64)
+        }
+        out.push(acc / chu.to_f32())
+        continue(i + 1u64)
+    }
+    .Ok(out)
+}
+
+pub fn load_wav_16k(path: str) -> Result<Vec<f32>, WavError> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path.clone())
+    let bytes = data ?? return .Err(WavError { kind: "read_failed" })
+    parse_wav(bytes)
+}

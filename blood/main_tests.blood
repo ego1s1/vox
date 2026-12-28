@@ -1,0 +1,30 @@
+namespace vox.main_tests
+
+test "atoi like upstream edges" {
+    assert vox.atoi_like("2") == 2i64
+    assert vox.atoi_like("2x") == 2i64
+    assert vox.atoi_like("x2") == 0i64
+    assert vox.atoi_like("-2") == -2i64
+    assert vox.atoi_like("0") == 0i64
+    assert vox.atoi_like("") == 0i64
+    assert vox.atoi_like("  99") == 99i64
+}
+
+test "history count defaults and clamps" {
+    assert vox.history_count(.None) == 10u64
+    assert vox.history_count(.Some("2")) == 2u64
+    assert vox.history_count(.Some("2x")) == 2u64
+    assert vox.history_count(.Some("x2")) == 1u64
+    assert vox.history_count(.Some("0")) == 1u64
+    assert vox.history_count(.Some("-2")) == 1u64
+    assert vox.history_count(.Some("99")) == 99u64
+}
+
+test "vlog prefix format" {
+    let line = vox.log.format_vlog_line(0i64, 0i64, "hello")
+    assert line == "00:00:00.000 vox: hello\n"
+    let p = vox.log.format_vlog_prefix(3661500000000i64, 0i64)
+    assert p == "01:01:01.500 vox: "
+    let shifted = vox.log.format_vlog_prefix(0i64, 3600i64)
+    assert shifted == "01:00:00.000 vox: "
+}

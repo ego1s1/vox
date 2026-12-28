@@ -1,0 +1,136 @@
+namespace vox.history
+
+
+pub fn json_escape(input: str) -> str {
+    let bytes = std.bytes.of_str(input.clone())
+    let out: str = ""
+    let n = bytes.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let c = bytes.get_cloned(i) ?? 0u8
+        if c == 34u8 {
+            out.push("\\\"")
+        } else if c == 92u8 {
+            out.push("\\\\")
+        } else if c == 8u8 {
+            out.push("\\b")
+        } else if c == 12u8 {
+            out.push("\\f")
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else if c == 9u8 {
+            out.push("\\t")
+        } else if c < 32u8 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            let hi = (c / 16u8).to_u64()
+            let lo = (c % 16u8).to_u64()
+            out.push(hex[hi..hi + 1u64].clone())
+            out.push(hex[lo..lo + 1u64].clone())
+        } else {
+            out.push(input[i..i + 1u64].clone())
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn history_line(ts_ms: i64, app: str, raw: str, text: str, audio_ms: i64, infer_ms: i64, total_ms: i64) -> str {
+    let out: str = ""
+    out.push("{\"ts\":")
+    out.push_i64(ts_ms)
+    out.push(",\"app\":\"")
+    out.push(json_escape(app.clone()))
+    out.push("\",\"raw\":\"")
+    out.push(json_escape(raw.clone()))
+    out.push("\",\"text\":\"")
+    out.push(json_escape(text.clone()))
+    out.push("\",\"audio_ms\":")
+    out.push_i64(audio_ms)
+    out.push(",\"infer_ms\":")
+    out.push_i64(infer_ms)
+    out.push(",\"total_ms\":")
+    out.push_i64(total_ms)
+    out.push("}\n")
+    out
+}
+
+pub fn append_history_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.Append) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _m = try std.sys.set_file_mode(fd, 384u32)
+    let _ = _m
+    let wr = try std.sys.Fs.write_all(fd, line.clone())
+    wr.is_ok()
+}
+
+pub fn append_history_at(dir: str, path: str, app: str, raw: str, text: str, audio_ms: i64, infer_ms: i64, total_ms: i64, ts_ms: i64) -> bool needs { std.sys.Fs } {
+    let _r = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+    let _ = _r
+    let line = history_line(ts_ms, app.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+    append_history_line(path.clone(), line)
+}
+
+pub fn append_history(app: str, raw: str, text: str, audio_ms: i64, infer_ms: i64, total_ms: i64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let ts_ms = std.sys.Clock.wall().ns / 1000000i64
+    let path = vox.config.history_file_path()
+    let dir = vox.config.history_dir()
+    append_history_at(dir, path, app.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms, ts_ms)
+}
+
+fn extract_text(line: str) -> Option<str> {
+    let root = std.json.Value.parse(line.clone()) catch { std.json.Bad { .. } => return Option.None }
+    if !root.is_object() {
+        return Option.None
+    }
+    let f = root.get("text") catch { std.NotFound { .. } => return Option.None }
+    f.as_str()
+}
+
+pub fn load_recent_from_text(content: str, max_items: u64) -> Vec<str> {
+    let lines = content.lines()
+    let ring: Vec<str> = []
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let s_opt = extract_text(line.clone())
+        let s_raw = s_opt ?? continue
+        let s = vox.text.trim_ws(s_raw.clone())
+        if s.is_empty() {
+            continue
+        }
+        ring.push(s)
+        if ring.len() > max_items {
+            let dropped = ring.try_remove(0u64)
+            let _ = dropped
+        }
+    }
+    let out: Vec<str> = []
+    let n = ring.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let idx = n - 1u64 - i
+        let item = ring.get_cloned(idx) ?? ""
+        out.push(item)
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn load_recent_history(max_items: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = vox.config.history_file_path()
+    let content = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [] }
+    load_recent_from_text(content, max_items)
+}
+
+pub fn load_recent_history_at(path: str, max_items: u64) -> Vec<str> needs { std.sys.Fs } {
+    let content = std.sys.Fs.read_text(path.clone()) catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [] }
+    load_recent_from_text(content, max_items)
+}
