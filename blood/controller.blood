@@ -321,7 +321,12 @@ pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, h
 pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     let taken0 = std.hot.try_box_take<CtrlState>(handle)
     let .Some(st0) = taken0 else { return 4u8 }
-    let cfg_snap = st0.cfg.clone()
+    // PR7: cfg is re-claimed fresh below per job (the loop claims
+    // state every iteration), so menu toggles/reloads applied to the
+    // box by the shim exports land at the next run — the Blood mirror
+    // of VoxEngine::update_config under cfg_mu (vox.mm:674-677),
+    // whose reads happen per-run / per-live-snapshot (885/916).
+    let _cfg_snap = st0.cfg.clone()
     let back0 = std.hot.try_box_put(handle, move st0)
     let _put0 = consume_back(move back0)
     // Each iteration claims fresh state by value, processes at most one
@@ -419,7 +424,7 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
         let (raw, fin) = if reused {
             (reused_raw.clone(), reused_text.clone())
         } else {
-            let res = try { vox.engine.run_once(mut eng, job.pcm.clone(), cfg_snap.vocabulary.clone())? } catch { std.Malformed { .. } => {
+            let res = try { vox.engine.run_once(mut eng, job.pcm.clone(), st.cfg.vocabulary.clone())? } catch { std.Malformed { .. } => {
                 let back_e = std.hot.try_box_put(handle, move st)
                 let _put_e = consume_back(move back_e)
                 return 6u8
@@ -428,7 +433,7 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
                 .Some(r) => r.text.clone(),
                 .None => "",
             }
-            let clean = vox.text.postprocess_text(rtxt.clone(), cfg_snap)
+            let clean = vox.text.postprocess_text(rtxt.clone(), st.cfg.clone())
             (rtxt, clean)
         }
         let next_st = deliver_result(move st, job.sid, raw.clone(), fin.clone(), job.front_app.clone(), audio_ms, job.released_ns, hist_dir.clone(), hist_path.clone())?
@@ -723,6 +728,8 @@ pub fn hook_begin(state: u64, locked: bool) -> i32 needs { std.sys.Clock, std.me
             let _put_code = consume_back(move back)
             let mic_c = std.ffi.CStr.from_str(mic)?
             let _ = vox.VoxSys.vox_audio_start_async(sid.to_u32(), mic_c)
+            // vox.mm:2558 beginSessionLocked main-queue hop.
+            vox.VoxSys.vox_set_icon(true, true)
             let _ = vox.VoxSys.vox_hud_show(state)
             vox.VoxSys.vox_play_blip(true, snd, vol)
             0
@@ -756,6 +763,8 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                 let sid = next.session_id.to_u32()
                 let _ = vox.VoxSys.vox_audio_stop(sid)
                 let _ = vox.VoxSys.vox_hud_hide()
+                // vox.mm:2472 hideHud (cancel path 2588-2593).
+                vox.VoxSys.vox_set_icon(false, next.ready)
                 let back = std.hot.try_box_put(state, move next)
                 let _put_code = consume_back(move back)
                 return 0
@@ -794,6 +803,8 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                 std.sync.Shared.release(move next_wake)
                 std.sync.Shared.release_mutex(move next_eng)
                 let _ = vox.VoxSys.vox_hud_hide()
+                // vox.mm:2472/2451 (dropped-silence hideHud/showHudCopied).
+                vox.VoxSys.vox_set_icon(false, closed.ready)
                 let back = std.hot.try_box_put(state, move closed)
                 let _put_code = consume_back(move back)
                 return 0
@@ -915,26 +926,66 @@ pub fn hook_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 needs {
 }
 
 // ---- Menu exports (vox.mm:2650-2712, 2716-2788) -------------------------
-// The shim menu items call these with the box handle. Exports cannot
-// carry Env/Fs (probe3b); toggle persistence therefore happens in the
-// non-export hook_menu_toggle (called by main/tests), while the live
-// export flips in-box state and re-renders via vox_menu_set_items.
+// The shim menu items call these with the box handle. PR7 probe7: an
+// @export providing std.sys.Host carries real Env/Fs (disk persist
+// proven from main + fresh pthread), so the live export persists
+// inline exactly like upstream main-thread handlers. The PR5
+// restriction was fork-context (worker_violation), not export-context.
+// hook_menu_toggle (non-export, Env/Fs) kept as-is for main/tests.
 // History copy is clipboard-only (no paste), upstream copyHistoryItem.
 
 pub fn menu_items_for(st: CtrlState) -> Vec<vox.menu.MenuItem> {
     vox.menu.menu_state(st.cfg.clone(), st.recent.clone(), st.ready, false, st.last_infer_ms, st.last_total_ms)
 }
 
+// Shared rebuild-with-fresh-cfg tail for the menu exports (PR7):
+// put the flipped/reloaded state back, then push the new menu list.
+// Mirrors upstream [self rebuildMenu] after flip/save (vox.mm:2664).
+fn menu_put_push(state: u64, move next: CtrlState, items: Vec<vox.menu.MenuItem>) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    let back = std.hot.try_box_put(state, move next)
+    let _put_code = consume_back(move back)
+    let _ = vox.push_menu(items)?
+    0
+}
+
+fn with_cfg(move from: CtrlState, cfg: vox.config.Config, recent: Vec<str>) -> CtrlState {
+    let out = CtrlState {
+        cfg: cfg.clone(),
+        tap: from.tap,
+        hud: from.hud,
+        hud_mode: from.hud_mode,
+        hud_locked: from.hud_locked,
+        session_id: from.session_id,
+        recording: from.recording,
+        locked: from.locked,
+        rec_started_ns: from.rec_started_ns,
+        recent: recent.clone(),
+        live_text: from.live_text.clone(),
+        ready: from.ready,
+        last_infer_ms: from.last_infer_ms,
+        last_total_ms: from.last_total_ms,
+        eng: std.sync.Shared.share(from.eng),
+        wake: std.sync.Shared.share(from.wake),
+    }
+    let e = from.eng
+    let w = from.wake
+    std.sync.Shared.release(move w)
+    std.sync.Shared.release_mutex(move e)
+    out
+}
+
 @export("vox_on_menu_toggle")
 pub fn on_menu_toggle(state: u64, toggle_id: i32) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
+    provide { std.sys.Host } {
         try { hook_menu_toggle_live(state, toggle_id)? } catch { std.Malformed { .. } => 6 }
+    }
     }
     }
 }
 
-pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
         .Busy => 3,
@@ -942,33 +993,19 @@ pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.
         .Claimed { value } => {
             let v = value
             let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
-            let items = vox.menu.menu_state(flipped.clone(), v.recent.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
-            let next = CtrlState {
-                cfg: flipped.clone(),
-                tap: v.tap,
-                hud: v.hud,
-                hud_mode: v.hud_mode,
-                hud_locked: v.hud_locked,
-                session_id: v.session_id,
-                recording: v.recording,
-                locked: v.locked,
-                rec_started_ns: v.rec_started_ns,
-                recent: v.recent.clone(),
-                live_text: v.live_text.clone(),
-                ready: v.ready,
-                last_infer_ms: v.last_infer_ms,
-                last_total_ms: v.last_total_ms,
-                eng: std.sync.Shared.share(v.eng),
-                wake: std.sync.Shared.share(v.wake),
-            }
-            let v_eng = v.eng
-            let v_wake = v.wake
-            std.sync.Shared.release(move v_wake)
-            std.sync.Shared.release_mutex(move v_eng)
-            let back = std.hot.try_box_put(state, move next)
-            let _put_code = consume_back(move back)
-            let _ = vox.push_menu(items)?
-            0
+            // vox.mm toggle handlers: flip -> engine.update_config
+            // (all but Sounds) -> save_config_toggles -> rebuildMenu.
+            // PR7 probe7: this export provides std.sys.Host, so the
+            // Env/Fs persistence above runs inline on the shim's
+            // menu-action thread exactly like upstream main thread.
+            // Engine seam: worker re-claims boxed cfg fresh per job.
+            let _upd = vox.menu.toggle_updates_engine(toggle_id)
+            vox.config.save_config_toggles(flipped.clone())
+            let _ = _upd
+            let rec_clone = v.recent.clone()
+            let items = vox.menu.menu_state(flipped.clone(), rec_clone.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let next = with_cfg(v, flipped.clone(), rec_clone)
+            menu_put_push(state, move next, items)?
         },
     }
 }
@@ -1012,6 +1049,68 @@ pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena
             let _put_code = consume_back(move back)
             let _ = vox.push_menu(items)?
             0
+        },
+    }
+}
+
+@export("vox_on_menu_open")
+pub fn on_menu_open(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_open_live(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+// openConfig (vox.mm:2705-2709): compute the config path the same way
+// load_config/save do (config_file_path over Env), hand it to the shim
+// NSWorkspace open. Boxed cfg untouched (upstream mutates nothing).
+pub fn hook_menu_open_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let path = vox.config.config_file_path()
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let cpath = std.ffi.CStr.from_str(path)?
+            let _ = vox.VoxSys.vox_open_config(cpath)
+            0
+        },
+    }
+}
+
+@export("vox_on_menu_reload")
+pub fn on_menu_reload(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_reload_live(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+// reloadConfig (vox.mm:2698-2703): _cfg = load_config() fresh ->
+// _engine.update_config(_cfg) -> rebuildMenu. No save. Engine seam is
+// the boxed cfg the worker re-claims per job (see toggle note).
+pub fn hook_menu_reload_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let fresh = vox.config.load_config()
+            let rec_clone = v.recent.clone()
+            let items = vox.menu.menu_state(fresh.clone(), rec_clone.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let next = with_cfg(v, fresh.clone(), rec_clone)
+            let _ = fresh
+            menu_put_push(state, move next, items)?
         },
     }
 }
@@ -1190,6 +1289,8 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                 let _put_code = consume_back(move back)
                 let mic_c = std.ffi.CStr.from_str(mic)?
                 let _ = vox.VoxSys.vox_audio_start_async(begin_sid.to_u32(), mic_c)
+                // vox.mm:2558 (via beginSessionLocked).
+                vox.VoxSys.vox_set_icon(true, true)
                 let _ = vox.VoxSys.vox_hud_show(state)
                 vox.VoxSys.vox_play_blip(true, snd2, vol2)
                 return dec.action
@@ -1206,6 +1307,7 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                     if vox.session.pcm_dropped(pcm_buf.len(), peak) {
                         let ended = end_pure(move with_tap, true, now_ns)
                         let _ = vox.VoxSys.vox_hud_hide()
+                        vox.VoxSys.vox_set_icon(false, ended.ready)
                         let back = std.hot.try_box_put(state, move ended)
                         let _put_code = consume_back(move back)
                         return dec.action
@@ -1230,6 +1332,7 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                 let sid = ended.session_id.to_u32()
                 let _ = vox.VoxSys.vox_audio_stop(sid)
                 let _ = vox.VoxSys.vox_hud_hide()
+                vox.VoxSys.vox_set_icon(false, ended.ready)
                 let back = std.hot.try_box_put(state, move ended)
                 let _put_code = consume_back(move back)
                 return dec.action
@@ -1258,7 +1361,8 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
 
 // Full tap entry for main/tests: Env/Fs-using branches (history append in
 // the deliver path) are reached only from non-export callers; the live
-// shim path uses hook_tap_core above (exports cannot carry Env/Fs needs).
+// shim path uses hook_tap_core above (exports CAN carry Env/Fs via a
+// std.sys.Host provide — PR7 probe7 — but the tap thread stays lean).
 pub fn hook_tap_state(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Env, std.sys.Fs } fails { std.Malformed } {
     hook_tap_core(state, mut ev, now_ns)?
 }

@@ -82,7 +82,7 @@ pub fn pack_menu(items: Vec<vox.menu.MenuItem>) -> (Vec<vox.MenuItem>, Vec<std.f
     for it in items {
         let c = std.ffi.CStr.from_str(it.title.clone())?
         titles.push(c)
-        packed.push(MenuItem { title: std.ffi.CStr.as_ptr(c), kind: it.kind, id: it.id, on: if it.on { 1 } else { 0 }, _pad: 0 })
+        packed.push(MenuItem { title: std.ffi.CStr.as_ptr(c), kind: it.kind, id: it.id, on: if it.on { 1 } else { 0 }, enabled: if it.enabled { 1 } else { 0 } })
     }
     (packed.clone(), titles.clone())
 }
@@ -103,7 +103,7 @@ pub struct MenuItem {
     pub kind: i32,
     pub id: i32,
     pub on: i32,
-    pub _pad: i32,
+    pub enabled: i32,
 }
 
 // Shim extern services. VoxSys is the GUI/main-thread surface; Prewarmer is
@@ -139,6 +139,13 @@ shareable extern service VoxSys {
     fn vox_hud_set_text(text: std.ffi.CStr) -> () = "vox_hud_set_text"
     fn vox_hud_measured_height() -> f32 = "vox_hud_measured_height"
     fn vox_tap_trampoline_for_test(mut ev: TapEvent, state: u64) -> i32 = "vox_tap_trampoline_for_test"
+    fn vox_set_icon(active: bool, ready: bool) -> () = "vox_set_icon"
+    fn vox_icon_state() -> i32 = "vox_icon_state"
+    fn vox_open_config(path: std.ffi.CStr) -> i32 = "vox_open_config"
+    fn vox_menu_action_for_test(kind: i32, id: i32, on: i32, state: u64) -> i32 = "vox_menu_action_for_test"
+    fn vox_menu_drops() -> i32 = "vox_menu_drops"
+    fn vox_menu_probe_enabled_packed() -> i32 = "vox_menu_probe_enabled_packed"
+    fn vox_last_open_result() -> i32 = "vox_last_open_result"
 }
 
 // --history helpers (slice1 ownership; atoi mirrors upstream argc parse).
@@ -511,6 +518,90 @@ pub fn run_menu_probe() -> u8 needs { VoxSys, std.sys.Stdio, std.mem.Arena, std.
     if rendered == items.len().to_i32() { 0u8 } else { 3u8 }
 }
 
+
+// --menu-probe2 (PR7): REAL shim action path, no AX clicking.
+// Sets HOME to a temp dir (setenv reaches std.sys.Env — probe8),
+// writes a fixture config, boxes state, then:
+//   icon launch (false,false) -> begin-ready (true,true) ->
+//   toggle 0 via vox_menu_action_for_test (shim selector -> Blood
+//   export -> real save) -> assert disk flipped + box flipped ->
+//   open (kind 3, returns opened flag) -> edit fixture on disk ->
+//   reload (kind 4) -> assert box picked up edit.
+// rc0 iff every assert holds.
+pub fn run_menu_probe2() -> u8 needs { VoxSys, vox.transcribe_svc.EnvSet, std.sys.Stdio, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let home = "/tmp/vox-menu-probe2-home"
+    let _md = try std.sys.Fs.make_dir_all("/tmp/vox-menu-probe2-home/.config/vox")
+    let _ = _md
+    let hn = std.ffi.CStr.from_str("HOME")?
+    let hv = std.ffi.CStr.from_str(home)?
+    let _sr = vox.transcribe_svc.EnvSet.setenv(hn, hv, 1)
+    let _ = _sr
+    let fixture = "{\"minimal_punctuation\": true, \"lowercase\": true, \"clean_fillers\": true, \"sounds\": true, \"live_transcript\": true, \"show_menu_bar\": true}"
+    std.sys.Fs.write("/tmp/vox-menu-probe2-home/.config/vox/config.json", std.bytes.of_str(fixture))?
+    let cfg0 = vox.config.load_config()
+    let st = vox.controller.fresh_state(cfg0)
+    let raw = std.hot.try_box_new_shared(move st)
+    let handle: u64 = match raw {
+        .Ok(h) => h,
+        .Err(st2) => {
+            let _c = vox.controller.consume_back(.Some(st2))
+            std.sys.Stdio.write_out("menu_probe2 box FAILED\n")?
+            return 9u8
+        },
+    }
+    // Icon: launch state (setupStatusItem NO/NO) then engine-ready
+    // (NO/YES) then begin (YES/YES) — mirrors vox.mm call sites.
+    VoxSys.vox_set_icon(false, false)
+    let ic0 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(false, true)
+    let ic1 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(true, true)
+    let ic2 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(false, true)
+    let ic3 = VoxSys.vox_icon_state()
+    // Enabled flags via offscreen render of the real decision list.
+    let items0 = vox.menu.menu_state(cfg0.clone(), [], true, true, 0, 0)
+    let (packed0, _t0) = pack_menu(items0.clone())?
+    let rendered0 = VoxSys.vox_menu_probe_render(packed0, packed0.len().to_i32())
+    let _ = rendered0
+    let (oe, re_) = vox_menu_probe_enabled_flags()
+    // Toggle 0 (minimal_punctuation true->false) through the shim.
+    let rc_tog = VoxSys.vox_menu_action_for_test(2, 0, 0, handle)
+    let disk1 = vox.config.load_config()
+    let box1 = peek_cfg(handle)
+    let disk_minp = disk1.minimal_punctuation
+    // Open (kind 3): export rc 0; shim open result via getter
+    // (2 = path valid without an app, 1 = opened live).
+    let rc_open = VoxSys.vox_menu_action_for_test(3, -1, 0, handle)
+    let open_result = VoxSys.vox_last_open_result()
+    // Reload: flip lowercase on disk, drive kind 4, box must follow.
+    let fixture2 = "{\"minimal_punctuation\": false, \"lowercase\": false, \"clean_fillers\": true, \"sounds\": true, \"live_transcript\": true, \"show_menu_bar\": true}"
+    std.sys.Fs.write("/tmp/vox-menu-probe2-home/.config/vox/config.json", std.bytes.of_str(fixture2))?
+    let rc_rel = VoxSys.vox_menu_action_for_test(4, -1, 0, handle)
+    let box2 = peek_cfg(handle)
+    let drops_packed = VoxSys.vox_menu_drops()
+    let dr = drops_packed & 0xFFFF
+    let en = (drops_packed >> 16) & 0xFF
+    let dn = (drops_packed >> 24) & 0xFF
+    std.sys.Stdio.write_out("menu_probe2 icons=$ic0/$ic1/$ic2/$ic3 enabled_open=$oe enabled_reload=$re_ toggle_rc=$rc_tog disk_minp=$disk_minp box_minp=${box1.0} box_lower_before=${box1.1} open_rc=$rc_open open_result=$open_result reload_rc=$rc_rel box_minp_after=${box2.0} box_lower_after=${box2.1} drops=$dr enqueued=$en drained=$dn\n")?
+    let ok = ic0 == 0 && ic1 == 2 && ic2 == 3 && ic3 == 2 && oe == 1 && re_ == 1 && rc_tog == 0 && disk_minp == false && box1.0 == false && box1.1 == true && rc_open == 0 && (open_result == 1 || open_result == 2) && rc_rel == 0 && box2.0 == false && box2.1 == false
+    if ok { 0u8 } else { 4u8 }
+}
+
+pub fn peek_cfg(state: u64) -> (bool, bool) needs { std.mem.Arena } {
+    let taken = std.hot.try_box_take<vox.controller.CtrlState>(state)
+    let .Some(v) = taken else { return (false, false) }
+    let out = (v.cfg.minimal_punctuation, v.cfg.lowercase)
+    let back = std.hot.try_box_put(state, move v)
+    let _pb = vox.controller.consume_back(move back)
+    out
+}
+
+pub fn vox_menu_probe_enabled_flags() -> (i32, i32) needs { VoxSys } {
+    let packed = VoxSys.vox_menu_probe_enabled_packed()
+    (packed & 1, (packed >> 1) & 1)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
     provide { std.sys.Clock.Live } {
@@ -559,6 +650,9 @@ pub fn main() -> u8 {
             }
             if a0 == "--menu-probe" {
                 return try { run_menu_probe()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
+            if a0 == "--menu-probe2" {
+                return try { run_menu_probe2()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
             }
         }
         // GUI path: build controller state, hand the opaque handle to the

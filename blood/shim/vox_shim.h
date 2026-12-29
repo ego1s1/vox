@@ -33,14 +33,18 @@ extern "C" {
 // vox_on_menu_copy(idx): idx is the recent-list index (tag), upstream
 // copyHistoryItem (vox.mm:2650-2657) — clipboard-only, no paste.
 // vox_on_menu_quit: upstream quitApp (vox.mm:2708-2712) -> [NSApp terminate:].
+// vox_on_menu_open / vox_on_menu_reload (PR7): upstream openConfig /
+// reloadConfig (vox.mm:2698-2709). PR7 probe7 proved an @export CAN
+// provide real Env/Fs layers (std.sys.Host) and persist to disk from
+// any thread, so both run synchronously in Blood like upstream's
+// main-thread handlers: reload loads fresh + swaps boxed cfg + rebuilds;
+// open hands the Blood-computed config path to vox_open_config below.
 // Returns are ignored by the shim except as diagnostics.
 int32_t vox_on_menu_toggle(uint64_t state, int32_t toggle_id);
 int32_t vox_on_menu_copy(uint64_t state, int32_t idx);
 int32_t vox_on_menu_quit(uint64_t state);
-// Reload/open-config exist upstream (vox.mm:2697-2707) but are NOT in this
-// ABI: reload needs Env/Fs which an @export cannot carry (probe3b); the
-// Blood menu_state list still emits both items (enabled) and the shim
-// posts them as disabled no-ops. See README deviation note.
+int32_t vox_on_menu_open(uint64_t state);
+int32_t vox_on_menu_reload(uint64_t state);
 
 // Tap trampoline calls this for every CGEvent-tap event. Return value:
 //   0 = pass event through unchanged
@@ -173,7 +177,7 @@ typedef struct VoxMenuItem {
     int32_t      kind;
     int32_t      id;
     int32_t      on;
-    int32_t      _pad;
+    int32_t      enabled;
 } VoxMenuItem;
 
 // Creates the status item (no-op when show_menu_bar is false or already
@@ -187,6 +191,38 @@ int32_t vox_menu_set_items(const VoxMenuItem * items, int32_t n);
 // returns the rendered count (-1 on failure). Does not touch the live
 // status item. Used by --menu-probe without clicking/AX trust.
 int32_t vox_menu_probe_render(const VoxMenuItem * items, int32_t n);
+
+// Icon state (vox.mm:2293-2307 setIconActive; call sites 2289/2221/
+// 2451/2472/2558): Blood drives via vox_set_icon; vox_icon_state packs
+// (active?1:0)|(ready?2:0) for probes. Fallback titles ●/V stay
+// shim-side exactly as upstream.
+void    vox_set_icon(bool active, bool ready);
+int32_t vox_icon_state(void);
+
+// Open config.json (vox.mm:2705-2709 openConfig): opens the given path
+// (Blood-computed, mirrors config_file_path()) via NSWorkspace.
+// Returns 1 opened, 0 failed/nil. Main-queue hopped.
+int32_t vox_open_config(const char * path);
+
+// Menu-probe2 seams (PR7): drive the REAL shim action dispatch
+// (onMenuToggle/onMenuOpen/onMenuReload selectors incl. enabled +
+// target wiring) without AX clicking, and read back oracle counters.
+// kind: 3=open, 4=reload, 2=toggle(id=toggle_id, on=unused).
+// Returns the Blood export rc, or -100 when no controller/menu exists.
+// *enabled_out (either may be NULL) receives the rendered Open/Reload
+// enabled flags of the last built offscreen menu (probe_render stamps
+// them; live set_items stamps them too).
+int32_t vox_menu_action_for_test(int32_t kind, int32_t id, int32_t on, uint64_t state);
+void    vox_menu_probe_enabled(int32_t * open_enabled, int32_t * reload_enabled);
+int32_t vox_menu_probe_enabled_packed(void);
+int32_t vox_last_open_result(void);  // 2 = path valid (no app), 1 opened, 0 failed  // bit0 open, bit1 reload
+// Bounded ring of pending menu actions when the box is Busy/Invalid:
+// shim enqueues (kind,id) instead of dropping silently; drops counted.
+// vox_menu_drops packs dropped|enqueued<<16|drained<<24 — drained counts
+// enqueue slots consumed by the probe drain; in the live app the
+// export-claim path runs inline and the ring only backs Busy races
+// (replayed by the next successful action; see vox_shim.mm).
+int32_t vox_menu_drops(void);  // packed dr|en<<16|dn<<24
 
 // Installs the CGEventTap (session/head/default, FlagsChanged|KeyDown) on the
 // main run loop. Returns true iff the tap port was created and enabled.
