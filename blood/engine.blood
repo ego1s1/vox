@@ -36,15 +36,15 @@ priv fn set_ane_dir(dir: str) needs { vox.transcribe_svc.EnvSet, std.mem.Arena }
     let _ = vox.transcribe_svc.EnvSet.setenv(name, val, 1)
 }
 
-// Silent-run fallback (vox.mm:721-727): when the shim ANE prewarm hook
-// reports unavailable, run the session once on a silent buffer so the ANE
-// buckets compile lazily on first real use instead. 24000 samples hits the
-// T60 bucket, 80000 the T144 bucket (vox.mm:580-581).
-pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, long_bucket: bool) needs { vox.transcribe_svc.Transcribe, vox.Prewarmer } {
-    let warmed = vox.prewarm_ane(session, long_bucket)
-    if warmed {
-        return
-    }
+// Silent-run fallback executor (vox.mm:721-727): run the session once on a
+// silent buffer so the ANE buckets compile lazily on first real use.
+// 24000 samples hits the T60 bucket, 80000 the T144 bucket (vox.mm:580-581).
+// PR6: the ANE hook attempt is the caller's job (prewarm_sync / load call
+// vox.prewarm_ane first, exactly like vox.mm prewarm_sync). The old body
+// re-tried the hook here, and with the hook unresolvable (PR6 root cause)
+// every load paid hook+inference x2 where upstream pays ANE-or-inference.
+pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, long_bucket: bool) needs { vox.transcribe_svc.Transcribe } {
+    let _ = long_bucket
     let buf: Vec<f32> = Vec.with_capacity(n_samples)
     loop (i: u64 = 0) {
         if i >= n_samples { break }
@@ -59,7 +59,7 @@ pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, lon
 // Load sequence with prewarm smoke runs (vox.mm:637-644). Returns
 // .Ok(engine) on success or .Err(status_code) carrying the raw
 // transcribe_status discriminant (missing model file must yield 3).
-pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.mem.Arena } fails { std.Malformed } {
+pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.mem.Arena, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
     provide { std.mem.Arena } {
         set_ane_dir(ane_dir)?
         let path = std.ffi.CStr.from_str(model_path)?
@@ -85,8 +85,16 @@ pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.tr
         }
         let .Some(session) = out_s else { return .Err(vox.transcribe_svc.Status.code(st2)) }
         let eng = Engine { model: .Some(model), session: .Some(session) }
-        silent_run(session, 24000, false)
-        silent_run(session, 80000, true)
+        // Prewarm both buckets via prewarm_sync (vox.mm:637-638): ANE hook
+        // first (vlog prewarm(T60/T144,ane) Nms), one silent inference only
+        // as fallback. Route via sync so load logs match upstream exactly.
+        let _pw0 = vox.prewarm_sync(session, false, true, false, false, 0i64)
+        let _pw1 = vox.prewarm_sync(session, true, true, false, false, 0i64)
+        // Dummy warmup run (vox.mm:641-644): compile & cache VocabularyBias
+        // + warm decoder weights once at startup. PR5/PR6 parity: upstream
+        // pays this in load(); Blood previously skipped it, deferring the
+        // cost (and VocabularyBias compile) to the first real run.
+        let _warm = silent_run(session, 24000, false)
         .Ok(eng)
     }
 }

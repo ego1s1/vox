@@ -182,6 +182,11 @@ shareable extern service Transcribe {
     fn timings_init(mut t: Timings) -> () = "transcribe_timings_init"
     fn get_timings(session: SessionHandle, mut out: Timings) -> Status = "transcribe_get_timings"
     fn full_text(session: SessionHandle) -> std.ffi.CStr = "transcribe_full_text"
+    // ANE prewarm (vox.mm:503,716): strong FFI reference. PR6 measured the
+    // shim's dlsym(RTLD_DEFAULT) lookup never resolved (nothing referenced
+    // the symbol, linker dropped model.cpp.o's entry), so every prewarm
+    // took the silent-run fallback. This strong ref pulls the member.
+    fn parakeet_prewarm_ane(session: SessionHandle, long_bucket: bool) -> bool = "transcribe_parakeet_prewarm_ane"
 }
 
 // std.sys.Env has no setter (probe: var/vars/snapshot read-only, no setenv in

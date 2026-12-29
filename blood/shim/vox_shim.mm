@@ -64,14 +64,24 @@
 
 #include "vox_shim.h"
 
-// Weak ANE prewarm hook (vox.mm:503). Absent unless libtranscribe is linked.
-// NOTE: upstream declares this weak (vox.mm:503), but on this toolchain a
-// weak_import declaration still emits a strong undefined symbol and fails
-// to link when libtranscribe is absent. Resolve via dlsym(RTLD_DEFAULT)
-// instead: identical semantics (NULL when absent -> Blood silent-run
-// fallback), links in both configurations.
+// ANE prewarm hook (vox.mm:503,716). Upstream declares
+// transcribe_parakeet_prewarm_ane weak and calls it directly: the weak
+// reference pulls model.cpp.o from libtranscribe.a at link time and binds
+// locally (NULL when the library/ANE is absent -> silent-run fallback).
+// PR6 measured: the previous dlsym(RTLD_DEFAULT) lookup never resolved in
+// the Blood binary -- nothing referenced the symbol, so the linker dropped
+// model.cpp.o's entry point and it was absent from the export trie; every
+// prewarm silently took the full silent-run fallback instead of the ANE
+// path (upstream logs prewarm(T60,ane) ~10ms; Blood logged nothing).
+// Fix: weak reference (probe-verified: pulls the member, binds `t`, NULL
+// session returns false). dlsym fallback kept for the no-libtranscribe
+// configuration the original comment worried about.
+extern "C" __attribute__((weak)) bool transcribe_parakeet_prewarm_ane(void * session, int long_bucket);
 typedef bool (*VoxPrewarmFn)(void * session, int long_bucket);
 static VoxPrewarmFn resolve_prewarm(void) {
+    if (&transcribe_parakeet_prewarm_ane) {
+        return reinterpret_cast<VoxPrewarmFn>(&transcribe_parakeet_prewarm_ane);
+    }
     static VoxPrewarmFn cached = nullptr;
     static int tried = 0;
     if (!tried) {
