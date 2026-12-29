@@ -146,6 +146,25 @@ fn notify_wake(st: CtrlState) {
     std.sync.Shared.release(move w)
 }
 
+// PCM copy-out fix helper (definite bug, probe-verified 2026-12-29):
+// Vec.filled gives len==cap so @ptr FFI writes land inside len and read
+// back via get_cloned (probe: len=3 filled -> e0=10.0). with_capacity
+// (len==0) silently lost every sample. capped guards plen>cap and
+// copied>cap (error case 5) by clamping to the buffer length.
+pub fn pcm_from_copied(src: Vec<f32>, copied: u64) -> Vec<f32> {
+    let n = if copied < src.len() { copied } else { src.len() }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let v = src.get_cloned(i) ?? 0.0
+        out.push(v)
+        continue(i + 1u64)
+    }
+    out
+}
+
 // beginSessionLocked effects minus audio/HUD/blip thread hops, which the
 // hook layer performs (vox.mm:2519-2563). Pure state + engine notify.
 pub fn begin_pure(move st: CtrlState, locked: bool, now_ns: i64) -> CtrlState {
@@ -294,7 +313,7 @@ pub fn paste_last_pure(move st: CtrlState) -> (CtrlState, Option<str>) {
 // Engine worker loop body (vox.mm:775-944 adapted): one owner task runs
 // run_once; live snapshots ride the shim snapshot copy-out; settled reuse
 // short-circuits the final run. Jobs carry already-stopped PCM.
-pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } {
+pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, hist_path: str, log_dir: str, log_path: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } {
     let wmain = {
         let taken = std.hot.try_box_take<CtrlState>(handle)
         let .Some(st0) = taken else { return 4u8 }
@@ -306,7 +325,7 @@ pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, h
     let out: u8 = scope {
         let tk = fork {
             let eng_local = eng_in
-            try { worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone())? } catch { std.Malformed { .. } => 6u8 }
+            try { worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone(), log_dir.clone(), log_path.clone())? } catch { std.Malformed { .. } => 6u8 }
         }
         let r = std.sync.Shared.with(wmain, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(1000000); true })
         let _ = r
@@ -318,7 +337,8 @@ pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, h
     out
 }
 
-pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str, log_dir: str, log_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker_body enter", log_dir.clone(), log_path.clone()) }
     let taken0 = std.hot.try_box_take<CtrlState>(handle)
     let .Some(st0) = taken0 else { return 4u8 }
     // PR7: cfg is re-claimed fresh below per job (the loop claims
@@ -368,6 +388,7 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
                 let since_live_ms: i64 = (now - last_live_at_ns) / 1000000
                 let live_on = st.cfg.live_transcript
                 let dec = vox.session.cadence_decide(live_on, true, held_ms, since_last_ms, since_live_ms, last_live_samples)
+                if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker cadence action=${dec.action} held_ms=$held_ms sid=$_rec_sid", log_dir.clone(), log_path.clone()) }
                 if dec.action == vox.session.ACT_KILL {
                     let eng_k = std.sync.Shared.share(st.eng)
                     let _ = std.sync.Shared.with_mutex(eng_k, |mut e: EngShared| -> bool { e.recording_active = false; true })
@@ -388,7 +409,7 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
                     continue
                 }
                 if dec.action == vox.session.ACT_LIVE {
-                    let _ = try { do_live_snapshot(handle, mut eng, dec, st.cfg.clone())? } catch { std.Malformed { .. } => 6u8 }
+                    let _ = try { do_live_snapshot(handle, mut eng, dec, st.cfg.clone(), log_dir.clone(), log_path.clone())? } catch { std.Malformed { .. } => 6u8 }
                     let back = std.hot.try_box_put(handle, move st)
                     let _put_code = consume_back(move back)
                     continue
@@ -409,11 +430,14 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
             continue
         }
         if job.cancel {
+            if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker job cancel sid=${job.sid} pcm=${job.pcm.len()}", log_dir.clone(), log_path.clone()) }
             let back = std.hot.try_box_put(handle, move st)
             let _put_code = consume_back(move back)
             continue
         }
         let audio_ms: i64 = ((job.pcm.len() * 1000u64) / 16000u64).to_i64()
+        let _wj_t0 = mono_ns()
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker job sid=${job.sid} pcm=${job.pcm.len()} audio_ms=$audio_ms", log_dir.clone(), log_path.clone()) }
         let eng_sh3 = std.sync.Shared.share(st.eng)
         let reuse_info = std.sync.Shared.with_mutex(eng_sh3, |mut e: EngShared| -> (bool, str, str) {
             let r = vox.session.reuse_live(e.last_live_sid, job.sid.to_u64(), e.last_live_settled, e.last_live_text.is_empty(), job.last_voice, e.last_live_samples)
@@ -421,10 +445,11 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
         })
         std.sync.Shared.release_mutex(move eng_sh3)
         let (reused, reused_raw, reused_text) = reuse_info
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker reuse sid=${job.sid} reused=$reused", log_dir.clone(), log_path.clone()) }
         let (raw, fin) = if reused {
             (reused_raw.clone(), reused_text.clone())
         } else {
-            let res = try { vox.engine.run_once(mut eng, job.pcm.clone(), st.cfg.vocabulary.clone())? } catch { std.Malformed { .. } => {
+            let res = try { vox.engine.run_once_logged(mut eng, job.pcm.clone(), st.cfg.vocabulary.clone(), log_dir.clone(), log_path.clone())? } catch { std.Malformed { .. } => {
                 let back_e = std.hot.try_box_put(handle, move st)
                 let _put_e = consume_back(move back_e)
                 return 6u8
@@ -436,7 +461,9 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
             let clean = vox.text.postprocess_text(rtxt.clone(), st.cfg.clone())
             (rtxt, clean)
         }
-        let next_st = deliver_result(move st, job.sid, raw.clone(), fin.clone(), job.front_app.clone(), audio_ms, job.released_ns, hist_dir.clone(), hist_path.clone())?
+        let _wj_ms = (mono_ns() - _wj_t0) / 1000000
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("worker run_once done sid=${job.sid} raw_len=${raw.len()} fin_len=${fin.len()} infer_ms=$_wj_ms", log_dir.clone(), log_path.clone()) }
+        let next_st = deliver_result(move st, job.sid, raw.clone(), fin.clone(), job.front_app.clone(), audio_ms, job.released_ns, hist_dir.clone(), hist_path.clone(), log_dir.clone(), log_path.clone())?
         let back = std.hot.try_box_put(handle, move next_st)
         let _put_code = consume_back(move back)
         continue
@@ -449,7 +476,7 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
 // last_live_* when the session still matches (recording or queued front),
 // and push cleaned text to the HUD via vox_hud_set_text only when the
 // emit gate passes (non-empty, changed, still recording, queue empty).
-pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.session.Cadence, cfg: vox.config.Config) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.session.Cadence, cfg: vox.config.Config, log_dir: str, log_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     let taken = std.hot.try_box_take<CtrlState>(handle)
     let .Some(st0) = taken else { return 4u8 }
     let eng_first = std.sync.Shared.share(st0.eng)
@@ -458,10 +485,14 @@ pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.sessio
     let back0 = std.hot.try_box_put(handle, move st0)
     let _put0 = consume_back(move back0)
     let sid32 = rec_sid2.to_u32()
-    let pcm_buf: Vec<f32> = Vec.with_capacity(960000u64)
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("live snapshot begin sid=${rec_sid2} last_samples=$last_live_samples2 min_delta=${dec.min_delta}", log_dir.clone(), log_path.clone()) }
+    // FIX: filled (len==cap) so shim writes are visible in len; clamp
+    // plen to cap below (error case 5: plen>cap must never over-read).
+    let pcm_buf: Vec<f32> = Vec.filled(960000u64, 0.0)
     let voice: u64 = 0
     let plen: u64 = 0
     let ok = vox.VoxSys.vox_audio_snapshot(sid32, last_live_samples2, dec.min_delta, mut pcm_buf, 960000u64, mut voice, mut plen)
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("live snapshot fetched ok=$ok plen=$plen voice=$voice", log_dir.clone(), log_path.clone()) }
     // vox.mm:870-872 stamps last_live_at right after the fetch attempt.
     {
         let taken3 = std.hot.try_box_take<CtrlState>(handle)
@@ -473,10 +504,11 @@ pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.sessio
         let _put3 = consume_back(move back3)
     }
     if !ok || plen > 960000u64 {
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("live snapshot gate_skip ok=$ok plen=$plen", log_dir.clone(), log_path.clone()) }
         return 0u8
     }
-    let _ = pcm_buf.len()
-    let res = vox.engine.run_once(mut eng, pcm_buf.clone(), cfg.vocabulary.clone())?
+    let snap_pcm = pcm_from_copied(pcm_buf.clone(), plen)
+    let res = vox.engine.run_once_logged(mut eng, snap_pcm.clone(), cfg.vocabulary.clone(), log_dir.clone(), log_path.clone())?
     let (raw, _mel) = match res {
         .Some(r) => (r.text.clone(), r.mel_ms),
         .None => ("", 0.0f32),
@@ -484,6 +516,7 @@ pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.sessio
     let clean = vox.text.postprocess_text(raw.clone(), cfg.clone())
     let _ = _mel
     let settled = vox.session.live_settled(voice, plen)
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("live snapshot ran raw_len=${raw.len()} clean_len=${clean.len()} settled=$settled", log_dir.clone(), log_path.clone()) }
     // Store + emit gate (vox.mm:885-895).
     let emit_now = {
         let taken2 = std.hot.try_box_take<CtrlState>(handle)
@@ -506,6 +539,7 @@ pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.sessio
         let _put2 = consume_back(move back2)
         r
     }
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("live snapshot emit_gate emit=$emit_now", log_dir.clone(), log_path.clone()) }
     if emit_now {
         let ctext = std.ffi.CStr.from_str(clean.clone())?
         vox.VoxSys.vox_hud_set_text(ctext)
@@ -518,8 +552,10 @@ pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.sessio
 // fork), recent-list update. Runs on the worker task; shim calls are
 // thread-safe (detect/pasteboard) except HUD show which the shim hops to
 // main.
-pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_app: str, audio_ms: i64, _released_ns: i64, hist_dir: str, hist_path: str) -> CtrlState needs { std.mem.Arena, std.sys.Clock, vox.VoxSys, std.sys.Fs } fails { std.Malformed } {
+pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_app: str, audio_ms: i64, _released_ns: i64, hist_dir: str, hist_path: str, log_dir: str, log_path: str) -> CtrlState needs { std.mem.Arena, std.sys.Clock, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    if !log_path.is_empty() { vox.log.log_line_file_precomputed("deliver begin sid=$sid raw_len=${raw.len()} text_len=${text.len()}", log_dir.clone(), log_path.clone()) }
     if text.is_empty() {
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("deliver empty_text sid=$sid (hide HUD path)", log_dir.clone(), log_path.clone()) }
         return st
     }
     let app_buf: Vec<u8> = Vec.zeroed_u8(256)
@@ -587,7 +623,8 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
         let done_wake = done.wake
         std.sync.Shared.release(move done_wake)
         std.sync.Shared.release_mutex(move done_eng)
-        let _ = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+        let _hist_ok = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("deliver history_appended ok=$_hist_ok sid=$sid target=$target", log_dir.clone(), log_path.clone()) }
         return copied
     }
     let hudn = vox.hud_state.begin_close(done.hud)
@@ -613,7 +650,8 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
     let done_wake2 = done.wake
     std.sync.Shared.release(move done_wake2)
     std.sync.Shared.release_mutex(move done_eng2)
-    let _ = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+    let _hist_ok = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+        if !log_path.is_empty() { vox.log.log_line_file_precomputed("deliver history_appended ok=$_hist_ok sid=$sid target=$target", log_dir.clone(), log_path.clone()) }
     closed
 }
 
@@ -682,7 +720,9 @@ pub fn on_tap_event(state: u64, mut ev: vox.TapEvent) -> i32 {
     provide { vox.Prewarmer } {
     provide { vox.VoxSys } {
         let now = mono_ns()
+        provide { std.sys.Host } {
         try { hook_tap_core(state, mut ev, now)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
     }
@@ -704,18 +744,23 @@ pub fn on_begin(state: u64, locked: i32) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.Prewarmer } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_begin(state, locked != 0)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
     }
     }
 }
 
-pub fn hook_begin(state: u64, locked: bool) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_begin(state: u64, locked: bool) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("hook_begin entry locked=$locked")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let now = mono_ns()
@@ -727,7 +772,8 @@ pub fn hook_begin(state: u64, locked: bool) -> i32 needs { std.sys.Clock, std.me
             let back = std.hot.try_box_put(state, move next)
             let _put_code = consume_back(move back)
             let mic_c = std.ffi.CStr.from_str(mic)?
-            let _ = vox.VoxSys.vox_audio_start_async(sid.to_u32(), mic_c)
+            let _astart = vox.VoxSys.vox_audio_start_async(sid.to_u32(), mic_c)
+            vox.log.log_line_file("hook_begin after audio_start_async sid=${sid.to_u32()} ok=$_astart")
             // vox.mm:2558 beginSessionLocked main-queue hop.
             vox.VoxSys.vox_set_icon(true, true)
             let _ = vox.VoxSys.vox_hud_show(state)
@@ -743,18 +789,23 @@ pub fn on_end(state: u64, commit: i32, reason: std.ffi.CStr) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.Prewarmer } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_end(state, commit != 0, reason)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
     }
     }
 }
 
-pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("hook_end entry commit=$commit")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let now = mono_ns()
@@ -771,11 +822,16 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
             }
             vox.VoxSys.vox_play_blip(false, v.cfg.sounds, v.cfg.sound_volume)
             let sid = v.session_id.to_u32()
+            vox.log.log_line_file("hook_end before audio_stop sid=$sid commit=$commit")
             let n = vox.VoxSys.vox_audio_stop(sid)
+            vox.log.log_line_file("hook_end after audio_stop sid=$sid n=$n")
             let last_voice = vox.VoxSys.vox_audio_last_voice()
-            let pcm_buf: Vec<f32> = Vec.with_capacity(n)
-            let copied = vox.VoxSys.vox_audio_pcm_copy(mut pcm_buf, n)
-            let _ = copied
+            // FIX (definite, probe-verified): filled gives len==cap so
+            // @ptr writes are visible; copied clamps to min(n, len).
+            let stage: Vec<f32> = Vec.filled(n, 0.0)
+            let copied = vox.VoxSys.vox_audio_pcm_copy(mut stage, n)
+            let pcm_buf = pcm_from_copied(stage.clone(), copied)
+            vox.log.log_line_file("hook_end after pcm_copy copied=$copied pcm_len=${pcm_buf.len()}")
             let peak = vox.session.peak_abs(pcm_buf.clone())
             if vox.session.pcm_dropped(pcm_buf.len(), peak) {
                 let next = end_pure(move v, true, now)
@@ -856,18 +912,23 @@ pub fn on_paste_last(state: u64) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.Prewarmer } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_paste(state)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
     }
     }
 }
 
-pub fn hook_paste(state: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_paste(state: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("hook_paste entry")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let (st_after, text_opt) = paste_last_pure(move v)
@@ -892,17 +953,22 @@ pub fn on_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 {
     provide { std.Unsafe } {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_live(state, level, bands)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
     }
 }
 
-pub fn hook_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 needs { std.mem.Arena, vox.VoxSys, std.Unsafe } fails { std.Malformed } {
+pub fn hook_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 needs { std.mem.Arena, vox.VoxSys, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.vlog_verbose("hook_live entry level=$level")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             // Shim display-link feed (vox_shim onHudDisplayLink): bands are
@@ -986,10 +1052,13 @@ pub fn on_menu_toggle(state: u64, toggle_id: i32) -> i32 {
 }
 
 pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    vox.log.log_line_file("menu toggle entry id=$toggle_id")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
@@ -1013,11 +1082,13 @@ pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.
 // Full toggle with persistence (vox.mm toggle handlers 2659-2694:
 // flip -> engine.update_config -> save_config_toggles -> rebuildMenu).
 // Non-export: needs Env/Fs for save_config_toggles, so tests/main call it.
-pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs } fails { std.Malformed } {
+pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
@@ -1068,10 +1139,13 @@ pub fn on_menu_open(state: u64) -> i32 {
 // load_config/save do (config_file_path over Env), hand it to the shim
 // NSWorkspace open. Boxed cfg untouched (upstream mutates nothing).
 pub fn hook_menu_open_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    vox.log.log_line_file("menu open entry")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let path = vox.config.config_file_path()
@@ -1099,10 +1173,13 @@ pub fn on_menu_reload(state: u64) -> i32 {
 // _engine.update_config(_cfg) -> rebuildMenu. No save. Engine seam is
 // the boxed cfg the worker re-claims per job (see toggle note).
 pub fn hook_menu_reload_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
+    vox.log.log_line_file("menu reload entry")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let fresh = vox.config.load_config()
@@ -1119,16 +1196,21 @@ pub fn hook_menu_reload_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSy
 pub fn on_menu_copy(state: u64, idx: i32) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_menu_copy_live(state, idx)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
 }
 
-pub fn hook_menu_copy_live(state: u64, idx: i32) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_menu_copy_live(state: u64, idx: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("menu copy entry idx=$idx")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let target = vox.menu.copy_target(v.recent.clone(), idx)
@@ -1148,12 +1230,15 @@ pub fn hook_menu_copy_live(state: u64, idx: i32) -> i32 needs { std.mem.Arena, v
 pub fn on_menu_quit(state: u64) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
+        provide { std.sys.Host } {
         try { hook_menu_quit_live(state)? } catch { std.Malformed { .. } => 6 }
+        }
     }
     }
 }
 
-pub fn hook_menu_quit_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_menu_quit_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("menu quit entry")
     // Upstream quitApp calls [NSApp terminate:nil] (vox.mm:2708-2712).
     // Blood has no app handle here; the shim owns NSApp. Route through
     // the menu rebuild no-op return so the shim cannot hang: terminate
@@ -1162,8 +1247,10 @@ pub fn hook_menu_quit_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys 
     // so the box is never left claimed on quit races.
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let back = std.hot.try_box_put(state, move value)
             let _put_code = consume_back(move back)
@@ -1177,17 +1264,21 @@ pub fn on_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
     provide { std.sys.Clock.Live } {
+        provide { std.sys.Host } {
         hook_hud_tick(state, mut snap, dt)
+        }
     }
     }
     }
 }
 
-pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock } {
+pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let bands_arr: [f32; 9] = snap.bar_pos
@@ -1248,11 +1339,14 @@ pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 need
 
 // Direct tap entry for tests and the shim trampoline seam: claims state,
 // steps the pure FSM, applies begin/end verbs, returns the shim action.
-pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.vlog_verbose("tap event typ=${ev.typ} keycode=${ev.keycode} flags=${ev.flags} tagged=${ev.tagged}")
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
-        .Busy => 3,
-        .Invalid => 4,
+        .Busy => { vox.log.log_line_file("claim Busy (box contended)")
+                3 },
+        .Invalid => { vox.log.log_line_file("claim Invalid (bad handle)")
+                4 },
         .Claimed { value } => {
             let v = value
             let tev = vox.tap.TapEvent { typ: ev.typ, keycode: ev.keycode, flags: ev.flags, tagged: ev.tagged }
@@ -1279,6 +1373,7 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
             let v_wake = v.wake
             std.sync.Shared.release(move v_wake)
             std.sync.Shared.release_mutex(move v_eng)
+            vox.log.vlog_verbose("tap decision begin=${dec.begin} end=${dec.end} commit=${dec.end_commit} action=${dec.action}")
             if dec.begin {
                 let next = begin_pure(move with_tap, dec.begin_locked, now_ns)
                 let begin_sid = next.session_id
@@ -1288,7 +1383,8 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                 let back = std.hot.try_box_put(state, move next)
                 let _put_code = consume_back(move back)
                 let mic_c = std.ffi.CStr.from_str(mic)?
-                let _ = vox.VoxSys.vox_audio_start_async(begin_sid.to_u32(), mic_c)
+                let _astart2 = vox.VoxSys.vox_audio_start_async(begin_sid.to_u32(), mic_c)
+                vox.log.log_line_file("tap begin after audio_start_async sid=${begin_sid.to_u32()} ok=$_astart2")
                 // vox.mm:2558 (via beginSessionLocked).
                 vox.VoxSys.vox_set_icon(true, true)
                 let _ = vox.VoxSys.vox_hud_show(state)
@@ -1301,8 +1397,12 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                     let sid = with_tap.session_id.to_u32()
                     let n = vox.VoxSys.vox_audio_stop(sid)
                     let last_voice = vox.VoxSys.vox_audio_last_voice()
-                    let pcm_buf: Vec<f32> = Vec.with_capacity(n)
-                    let _ = vox.VoxSys.vox_audio_pcm_copy(mut pcm_buf, n)
+                    vox.log.log_line_file("tap end after audio_stop sid=$sid n=$n")
+                    // FIX: filled (len==cap) + clamp, see pcm_from_copied.
+                    let stage: Vec<f32> = Vec.filled(n, 0.0)
+                    let copied2 = vox.VoxSys.vox_audio_pcm_copy(mut stage, n)
+                    let pcm_buf = pcm_from_copied(stage.clone(), copied2)
+                    vox.log.log_line_file("tap end after pcm_copy copied=$copied2 pcm_len=${pcm_buf.len()}")
                     let peak = vox.session.peak_abs(pcm_buf.clone())
                     if vox.session.pcm_dropped(pcm_buf.len(), peak) {
                         let ended = end_pure(move with_tap, true, now_ns)
@@ -1363,7 +1463,7 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
 // the deliver path) are reached only from non-export callers; the live
 // shim path uses hook_tap_core above (exports CAN carry Env/Fs via a
 // std.sys.Host provide — PR7 probe7 — but the tap thread stays lean).
-pub fn hook_tap_state(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Env, std.sys.Fs } fails { std.Malformed } {
+pub fn hook_tap_state(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     hook_tap_core(state, mut ev, now_ns)?
 }
 

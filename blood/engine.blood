@@ -149,6 +149,38 @@ pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Opti
     try { finish_run(session, st)? } catch { std.Malformed { .. } => .None }
 }
 
+// Logging wrapper around run_once (the FFI run is the prime crash
+// suspect, so checkpoint BEFORE and AFTER it). log_dir/log_path are
+// precomputed parent-side (Env is a worker_violation inside forks, same
+// rule as history.append_history_precomputed); empty log_path disables
+// checkpoints entirely — bench() passes "" so --bench stderr parity
+// holds by construction. Error cases logged with codes: (1) session_none,
+// (2) FFI status via Option, (3) empty/short PCM lengths.
+pub fn run_once_logged(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>, log_dir: str, log_path: str) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.Malformed } {
+    let plen = pcm.len()
+    let vlen = vocabulary.len()
+    let has_sess = e.session.is_some()
+    if !log_path.is_empty() {
+        vox.log.log_line_file_precomputed("run_once begin pcm=$plen vocab=$vlen session_some=$has_sess", log_dir.clone(), log_path.clone())
+    }
+    if !has_sess {
+        if !log_path.is_empty() {
+            vox.log.log_line_file_precomputed("run_once session_none pcm=$plen vocab=$vlen", log_dir.clone(), log_path.clone())
+        }
+        return .None
+    }
+    let res = run_once(mut e, move pcm, vocabulary)?
+    if !log_path.is_empty() {
+        let rlen = match res {
+            .Some(r) => r.text.len(),
+            .None => 0u64,
+        }
+        let is_some = res.is_some()
+        vox.log.log_line_file_precomputed("run_once after result_some=$is_some text_len=$rlen", log_dir.clone(), log_path.clone())
+    }
+    res
+}
+
 fn finish_run(session: vox.transcribe_svc.SessionHandle, st: vox.transcribe_svc.Status) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
     let tm = vox.transcribe_svc.timings()
     let tst = vox.transcribe_svc.Transcribe.get_timings(session, mut tm)

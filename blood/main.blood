@@ -317,7 +317,7 @@ fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
                 let _ = prewarm_sync(sess, long_b, true, true, true, mono_ns())
             }
             let t0 = mono_ns()
-            let res = vox.engine.run_once(mut eng, pcm_orig.clone(), cfg.vocabulary.clone())?
+            let res = vox.engine.run_once_logged(mut eng, pcm_orig.clone(), cfg.vocabulary.clone(), "", "")?
             let wall_ms = ((mono_ns() - t0).to_f64()) / 1000000.0
             let (raw, mel, enc, dec) = match res {
                 .Some(r) => (r.text.clone(), r.mel_ms, r.encode_ms, r.decode_ms),
@@ -436,7 +436,7 @@ pub fn run_probe2() -> u8 needs { VoxSys, Prewarmer, std.sys.Stdio, std.mem.Aren
         let tk = fork {
             provide { std.mem.Arena } {
                 let eng_local = empty_eng
-                vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+                vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone(), "", "") ?? 6u8
             }
         }
         let _ = vox.controller.teardown(handle)
@@ -663,7 +663,12 @@ pub fn main() -> u8 {
         // NOT return until vox_app_run returns. Single fork level: main
         // forks worker_body directly (worker_loop's internal fork+join
         // would double-fork and trips worker_violation).
+        vox.log.log_line("main GUI start argc=${args.len()}")
+        vox.config.load_config_with_log()
         let cfg = vox.config.load_config()
+        let cfg_path = vox.config.config_file_path()
+        let cfg_exists = try { std.sys.Fs.exists(cfg_path.clone())? } catch { std.sys.IoError { .. } => false }
+        vox.log.log_line_file("main GUI cfg show_menu_bar=${cfg.show_menu_bar} cfg_exists=$cfg_exists cfg_path=$cfg_path model=${cfg.model_path} ane=${cfg.ane_dir}")
         let st = vox.controller.fresh_state(cfg.clone())
         let raw = std.hot.try_box_new_shared(move st)
         match raw {
@@ -672,18 +677,27 @@ pub fn main() -> u8 {
                 let eng_load = try { vox.engine.load(cfg.model_path.clone(), cfg.ane_dir.clone())? } catch { std.Malformed { .. } => Result<vox.engine.Engine, i32>.Err(3) }
                 let engine = match eng_load {
                     .Ok(e) => e,
-                    .Err(_code) => vox.engine.Engine { model: .None, session: .None },
+                    .Err(_code) => {
+                        vox.log.log_line_file("engine load failed status=$_code (error case 2)")
+                        vox.engine.Engine { model: .None, session: .None }
+                    },
                 }
+                vox.log.log_line_file("engine load ok session_some=${engine.session.is_some()}")
                 let hist_dir = vox.config.history_dir()
                 let hist_path = vox.config.history_file_path()
+                let _log_dir = vox.log.log_dir_path()
+                let _log_path = vox.log.log_file_path()
+                vox.log.log_line_file("main GUI worker fork starting log_path=$_log_path hist=$hist_path")
                 let out: u8 = scope {
                     let tk = fork {
                         provide { std.mem.Arena } {
                             let eng_local = engine
-                            vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+                            vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone(), _log_dir.clone(), _log_path.clone()) ?? 6u8
                         }
                     }
+                    vox.log.log_line_file("main GUI worker fork started")
                     let rc = VoxSys.vox_app_run(handle, cfg.show_menu_bar)
+                    vox.log.log_line_file("main GUI vox_app_run returned rc=$rc")
                     let _ = vox.controller.teardown(handle)
                     let joined = std.tasks.Task.join_ok(move tk)
                     let _j = joined

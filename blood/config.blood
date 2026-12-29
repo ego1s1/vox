@@ -208,6 +208,19 @@ pub fn load_config_from(text: str) -> Config needs { std.sys.Env } {
     apply_loaded(move cfg, root)
 }
 
+// Logging sibling of load_config: missing/unreadable config is error
+// case (1) — logged with the resolved path, never a silent default.
+// Kept separate so load_config's existing callers/tests are untouched.
+pub fn load_config_with_log() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = config_file_path()
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        vox.log.log_line_file("config missing path=$path (using defaults)")
+        return defaults()
+    }
+    load_config()
+}
+
 pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     let cfg = defaults()
     let path = config_file_path()

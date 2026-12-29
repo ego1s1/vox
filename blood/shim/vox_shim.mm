@@ -101,6 +101,19 @@ void vlog(const char * fmt, ...) {
     va_end(ap);
     std::fprintf(stderr, "vox-shim: %s\n", buf);
     std::fflush(stderr);
+    // Persistent tail (2026-12-29 crash logging): mirror to
+    // ~/.local/share/vox/vox.log. HOME unset or open fails -> stderr
+    // only (error case 7: logging must never crash the caller).
+    // Per-line fopen/fclose: no shared fd, safe across threads.
+    const char * home = std::getenv("HOME");
+    if (home && home[0]) {
+        char path[1024];
+        std::snprintf(path, sizeof(path), "%s/.local/share/vox/vox.log", home);
+        if (FILE * f = std::fopen(path, "a")) {
+            std::fprintf(f, "vox-shim: %s\n", buf);
+            std::fclose(f);
+        }
+    }
 }
 
 std::string ns_to_std(NSString * s) {
@@ -824,7 +837,12 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 
     // Never react to our own synthetic Cmd+V (forwarded with tagged=1 so
     // Blood can ignore too, but we do not swallow: upstream passes through).
+    vlog("tap_cb entry type=%u keycode=%lld flags=%llu tagged=%d",
+         static_cast<unsigned>(type), static_cast<long long>(ev.keycode),
+         static_cast<unsigned long long>(ev.flags), static_cast<int>(ev.tagged));
     int32_t act = vox_tap_event(state, &ev);
+    vlog("tap_cb act=%d type=%u keycode=%lld", act, static_cast<unsigned>(type),
+         static_cast<long long>(ev.keycode));
     if (act == 1) {
         return nullptr;
     }
@@ -842,7 +860,10 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     if (!ev) {
         return 0;
     }
+    vlog("tap_trampoline_for_test entry type=%u keycode=%lld", ev->type,
+         static_cast<long long>(ev->keycode));
     int32_t act = vox_tap_event(state, ev);
+    vlog("tap_trampoline_for_test act=%d", act);
     if (act == 2) {
         (void) vox_on_paste_last(state);
     }
@@ -1281,6 +1302,7 @@ bool vox_audio_start(uint32_t sid, const char * mic_uid) {
 }
 
 bool vox_audio_start_async(uint32_t sid, const char * mic_uid) {
+    vlog("audio_start_async sid=%u", sid);
     std::string uid = mic_uid ? mic_uid : "";
     dispatch_async(vox_audio_queue(), ^{
         (void)g_recorder.start(uid, sid);
@@ -1293,7 +1315,10 @@ uint64_t vox_audio_pcm_len(void) {
 }
 
 uint64_t vox_audio_pcm_copy(float * out, uint64_t cap) {
-    return static_cast<uint64_t>(g_recorder.pcm_copy(out, static_cast<size_t>(cap)));
+    uint64_t n = static_cast<uint64_t>(g_recorder.pcm_copy(out, static_cast<size_t>(cap)));
+    vlog("audio_pcm_copy cap=%llu copied=%llu", static_cast<unsigned long long>(cap),
+         static_cast<unsigned long long>(n));
+    return n;
 }
 
 void vox_audio_levels(float * bands9, float * level) {
@@ -1301,6 +1326,7 @@ void vox_audio_levels(float * bands9, float * level) {
 }
 
 uint64_t vox_audio_stop(uint32_t sid) {
+    vlog("audio_stop begin sid=%u", sid);
     // Bounded stop: the serial audio queue can be wedged inside
     // AudioQueueStart awaiting an XPC reply (headless hosts; sample-
     // verified mach_msg park). dispatch_sync behind it never returns.
@@ -1335,6 +1361,7 @@ uint64_t vox_audio_stop(uint32_t sid) {
     if (st->done.load(std::memory_order_acquire)) {
         uint64_t n = st->n;
         delete st;
+        vlog("audio_stop done sid=%u n=%llu", sid, static_cast<unsigned long long>(n));
         return n;
     }
     vlog("audio_stop TIMEOUT sid=%u after 3000ms (queue wedged; returning cached len)", sid);
@@ -1346,6 +1373,9 @@ uint64_t vox_audio_stop(uint32_t sid) {
 
 bool vox_audio_snapshot(uint32_t sid, uint64_t last_snap, uint64_t min_delta,
                         float * out, uint64_t cap, uint64_t * out_voice, uint64_t * out_len) {
+    vlog("audio_snapshot begin sid=%u last_snap=%llu min_delta=%llu cap=%llu", sid,
+         static_cast<unsigned long long>(last_snap), static_cast<unsigned long long>(min_delta),
+         static_cast<unsigned long long>(cap));
     size_t voice = 0;
     size_t len   = 0;
     bool ok      = g_recorder.snapshot_copy(sid, static_cast<size_t>(last_snap),
@@ -1357,6 +1387,8 @@ bool vox_audio_snapshot(uint32_t sid, uint64_t last_snap, uint64_t min_delta,
     if (out_len) {
         *out_len = static_cast<uint64_t>(len);
     }
+    vlog("audio_snapshot done ok=%d voice=%llu len=%llu", ok ? 1 : 0,
+         static_cast<unsigned long long>(voice), static_cast<unsigned long long>(len));
     return ok;
 }
 
@@ -1428,6 +1460,7 @@ int32_t vox_detect_target(char * buf, uint64_t cap) {
 }
 
 bool vox_deliver_text(const char * text, int32_t target) {
+    vlog("deliver_text len=%llu target=%d", text ? static_cast<unsigned long long>(std::strlen(text)) : 0ULL, target);
     if (!text || !text[0]) {
         return false;
     }
@@ -1599,6 +1632,8 @@ void vox_hud_hide(void) {
 }
 
 void vox_hud_set_text(const char * text) {
+    vlog("hud_set_text len=%llu %.80s", text ? static_cast<unsigned long long>(std::strlen(text)) : 0ULL,
+         text ? text : "");
     if (!g_controller) {
         return;
     }
@@ -1646,6 +1681,7 @@ std::vector<const char *> g_vocab_ptrs;
 }  // namespace
 
 const char ** vox_vocab_begin(const char * blob, int32_t len) {
+    vlog("vocab_begin len=%d", len);
     g_vocab_words.clear();
     g_vocab_ptrs.clear();
     if (len <= 0 || !blob) {
