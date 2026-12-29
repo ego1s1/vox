@@ -854,6 +854,10 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     CADisplayLink *    _hudLink;
     CFTimeInterval     _hudLastTs;
     BOOL               _hudVisible;
+    NSStatusItem *     _statusItem;
+    BOOL               _showMenuBar;
+    BOOL               _iconActive;
+    BOOL               _iconReady;
 }
 - (void)installEventTap;
 - (void)setupHudPanel;
@@ -863,6 +867,12 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
 - (void)presentHudPanelOnActiveSpace;
 - (void)onHudDisplayLink:(CADisplayLink *)link;
 - (void)ensureHudTimerRunning;
+- (void)setupStatusItem;
+- (void)setIconActive:(BOOL)active ready:(BOOL)ready;
+- (void)onMenuToggle:(NSMenuItem *)sender;
+- (void)onMenuCopy:(NSMenuItem *)sender;
+- (void)onMenuQuit:(NSMenuItem *)sender;
+- (void)onMenuStub:(NSMenuItem *)sender;
 @end
 
 @implementation VoxController
@@ -873,6 +883,10 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     vlog("launch QoS=USER_INTERACTIVE state=%llu", static_cast<unsigned long long>(_state));
     [self setupHudPanel];
+    // Status item only when Blood passed show_menu_bar (vox.mm:2117-2119).
+    if (_showMenuBar) {
+        [self setupStatusItem];
+    }
 
     // Mic permission prompt mirrors upstream ensurePermissionsAndTap
     // (vox.mm:2475-2478): ask once when undetermined, never block.
@@ -1064,6 +1078,54 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     [_hudLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
+// ---- Menu bar (vox.mm:2290-2307 icons, 2650-2788 actions/rebuild) ----
+// Blood owns every decision (menu_state list); the shim only renders.
+- (void)setupStatusItem {
+    if (_statusItem) {
+        return;
+    }
+    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    [self setIconActive:NO ready:NO];
+}
+
+- (void)setIconActive:(BOOL)active ready:(BOOL)ready {
+    _iconActive = active;
+    _iconReady  = ready;
+    if (!_statusItem) {
+        return;
+    }
+    NSStatusBarButton * btn = _statusItem.button;
+    NSString * sym          = active ? @"waveform.circle.fill" : (ready ? @"waveform" : @"ellipsis.circle");
+    NSImage * img           = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Vox"];
+    if (img) {
+        [img setTemplate:YES];
+        btn.image = img;
+        btn.title = @"";
+    } else {
+        btn.title = active ? @"●" : @"V";
+    }
+}
+
+- (void)onMenuToggle:(NSMenuItem *)sender {
+    (void) vox_on_menu_toggle(_state, static_cast<int32_t>([sender tag]));
+}
+
+- (void)onMenuCopy:(NSMenuItem *)sender {
+    (void) vox_on_menu_copy(_state, static_cast<int32_t>([sender tag]));
+}
+
+- (void)onMenuQuit:(NSMenuItem *)sender {
+    (void) sender;
+    (void) vox_on_menu_quit(_state);
+    [NSApp terminate:nil];
+}
+
+- (void)onMenuStub:(NSMenuItem *)sender {
+    // Open-config / reload have no Blood @export in this build (Env/Fs
+    // cannot cross the export seam). Disabled no-op, logged once here.
+    vlog("menu stub tapped title=%s (no export bound)", [[sender title] UTF8String] ?: "");
+}
+
 @end
 
 static VoxController * g_controller = nil;
@@ -1073,15 +1135,16 @@ static VoxController * g_controller = nil;
 // ---------------------------------------------------------------------------
 extern "C" {
 
-int32_t vox_app_run(uint64_t state) {
+int32_t vox_app_run(uint64_t state, bool show_menu_bar) {
     @autoreleasepool {
         NSApplication * app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         VoxController * ctrl = [[VoxController alloc] init];
         ctrl->_state         = state;
+        ctrl->_showMenuBar   = show_menu_bar ? YES : NO;
         g_controller         = ctrl;
         app.delegate         = ctrl;
-        vlog("vox_app_run enter (state=%llu)", static_cast<unsigned long long>(state));
+        vlog("vox_app_run enter (state=%llu show_menu_bar=%d)", static_cast<unsigned long long>(state), show_menu_bar ? 1 : 0);
         [app run];
         vlog("vox_app_run exit");
         g_controller = nil;
@@ -1168,15 +1231,46 @@ void vox_audio_levels(float * bands9, float * level) {
 }
 
 uint64_t vox_audio_stop(uint32_t sid) {
-    __block uint64_t n = 0;
-    dispatch_sync(vox_audio_queue(), ^{
-        std::vector<float> pcm = g_recorder.stop(sid);
+    // Bounded stop: the serial audio queue can be wedged inside
+    // AudioQueueStart awaiting an XPC reply (headless hosts; sample-
+    // verified mach_msg park). dispatch_sync behind it never returns.
+    // Run the stop on a detached worker with a 3 s deadline, mirroring
+    // vox_audio_probe; on timeout return the last copied-out length
+    // (stopped_pcm / pcm) so callers take the drop path instead of
+    // hanging. stop() itself only touches recorder state under locks.
+    struct StopState {
+        uint32_t sid = 0;
+        std::atomic<int> done{0};
+        uint64_t n = 0;
+    };
+    auto * st = new StopState();
+    st->sid = sid;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::vector<float> pcm = g_recorder.stop(st->sid);
         {
             std::lock_guard<std::mutex> lk(g_recorder.pcm_mu);
             g_recorder.stopped_pcm = pcm;
         }
-        n = static_cast<uint64_t>(pcm.size());
+        st->n = static_cast<uint64_t>(pcm.size());
+        st->done.store(1, std::memory_order_release);
     });
+    uint64_t waited = 0;
+    while (waited < 3000) {
+        if (st->done.load(std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        waited += 25;
+    }
+    if (st->done.load(std::memory_order_acquire)) {
+        uint64_t n = st->n;
+        delete st;
+        return n;
+    }
+    vlog("audio_stop TIMEOUT sid=%u after 3000ms (queue wedged; returning cached len)", sid);
+    uint64_t n = static_cast<uint64_t>(g_recorder.pcm_len());
+    // Leak st deliberately (mirrors vox_audio_probe): the detached
+    // worker may still write st->n/done after we give up.
     return n;
 }
 
@@ -1323,15 +1417,21 @@ void vox_play_blip(bool start_sound, bool enabled, float volume) {
     if (!enabled) {
         return;
     }
-    @autoreleasepool {
-        NSString * name = start_sound ? @"Tink" : @"Pop";
-        NSSound * s     = [NSSound soundNamed:name];
-        if (s) {
-            [s stop];
-            s.volume = volume;
-            [s play];
+    // Async play: the tap thread budget is <1ms and NSSound [play] can
+    // block on an audio XPC round-trip (headless hosts wedge forever).
+    // Upstream plays on the main queue path; here a utility-queue hop
+    // keeps the call non-blocking from any caller thread.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSString * name = start_sound ? @"Tink" : @"Pop";
+            NSSound * s     = [NSSound soundNamed:name];
+            if (s) {
+                [s stop];
+                s.volume = volume;
+                [s play];
+            }
         }
-    }
+    });
 }
 
 bool vox_prewarm_ane(uint64_t session_raw, bool long_bucket) {
@@ -1465,6 +1565,131 @@ bool vox_hud_visible(void) {
         v = g_controller ? g_controller->_hudVisible : NO;
     });
     return v;
+}
+
+// ---- Vocabulary arena (single slot, worker-confined; see header) ----
+// Mirrors vox.mm:740-751: the pointer array and every pointed-to string
+// outlive the transcribe_run call.
+namespace {
+std::vector<std::string> g_vocab_words;
+std::vector<const char *> g_vocab_ptrs;
+}  // namespace
+
+const char ** vox_vocab_begin(const char * blob, int32_t len) {
+    g_vocab_words.clear();
+    g_vocab_ptrs.clear();
+    if (len <= 0 || !blob) {
+        return nullptr;
+    }
+    const char * p   = blob;
+    const char * end = blob + len;
+    while (p < end) {
+        const char * nul = static_cast<const char *>(std::memchr(p, '\0', static_cast<size_t>(end - p)));
+        const char * seg_end = nul ? nul : end;
+        if (seg_end > p) {
+            g_vocab_words.emplace_back(p, static_cast<size_t>(seg_end - p));
+        }
+        if (!nul) {
+            break;
+        }
+        p = nul + 1;
+    }
+    if (g_vocab_words.empty()) {
+        return nullptr;
+    }
+    g_vocab_ptrs.reserve(g_vocab_words.size());
+    for (const std::string & w : g_vocab_words) {
+        g_vocab_ptrs.push_back(w.c_str());
+    }
+    return g_vocab_ptrs.data();
+}
+
+void vox_vocab_free(void) {
+    g_vocab_words.clear();
+    g_vocab_ptrs.clear();
+    g_vocab_words.shrink_to_fit();
+    g_vocab_ptrs.shrink_to_fit();
+}
+
+// ---- Menu rendering (Blood decides, shim renders) ----
+// Renders one Blood item list into `menu`. Returns rendered count.
+static int32_t render_menu_items(NSMenu * menu, const VoxMenuItem * items, int32_t n, VoxController * target) {
+    if (!menu || !items || n <= 0) {
+        return 0;
+    }
+    int32_t count = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        const VoxMenuItem & it = items[i];
+        NSString * title = it.title ? [NSString stringWithUTF8String:it.title] : @"";
+        if (it.kind == 6) {
+            [menu addItem:[NSMenuItem separatorItem]];
+            ++count;
+            continue;
+        }
+        SEL sel = nil;
+        if (it.kind == 1) {
+            sel = @selector(onMenuCopy:);
+        } else if (it.kind == 2) {
+            sel = @selector(onMenuToggle:);
+        } else if (it.kind == 5) {
+            sel = @selector(onMenuQuit:);
+        } else if (it.kind == 3 || it.kind == 4) {
+            sel = @selector(onMenuStub:);
+        }
+        NSMenuItem * mi = [[NSMenuItem alloc] initWithTitle:title action:sel keyEquivalent:(it.kind == 5 ? @"q" : @"")];
+        if (target) {
+            mi.target = target;
+        }
+        mi.tag = static_cast<NSInteger>(it.id);
+        if (it.kind == 0) {
+            mi.enabled = NO;
+        } else if (it.kind == 2) {
+            mi.state = it.on ? NSControlStateValueOn : NSControlStateValueOff;
+        } else if (it.kind == 3 || it.kind == 4) {
+            // No Blood export bound yet (Env/Fs seam): present but inert.
+            mi.enabled = NO;
+        }
+        [menu addItem:mi];
+        ++count;
+    }
+    return count;
+}
+
+int32_t vox_menu_set_items(const VoxMenuItem * items, int32_t n) {
+    if (!g_controller) {
+        return -1;
+    }
+    if (!g_controller->_statusItem) {
+        return -1;
+    }
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        NSMenu * menu = [[NSMenu alloc] init];
+        int32_t c     = render_menu_items(menu, items, n, g_controller);
+        g_controller->_statusItem.menu = menu;
+        // Refresh icon from the last setIconActive state (ready until an
+        // explicit active=true arrives; hud begin/end drive this in the
+        // live app via vox_hud_show paths — keep menu rebuild icon-neutral).
+        return c;
+    }
+    __block int32_t c = -1;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!g_controller || !g_controller->_statusItem) {
+            c = -1;
+            return;
+        }
+        NSMenu * menu = [[NSMenu alloc] init];
+        c             = render_menu_items(menu, items, n, g_controller);
+        g_controller->_statusItem.menu = menu;
+    });
+    return c;
+}
+
+int32_t vox_menu_probe_render(const VoxMenuItem * items, int32_t n) {
+    // Offscreen build only: no status item, no run loop, no AX trust.
+    @autoreleasepool {
+        NSMenu * menu = [[NSMenu alloc] init];
+        return render_menu_items(menu, items, n, nil);
+    }
 }
 
 }  // extern "C"
