@@ -186,3 +186,68 @@ headless-dependent: BLOCKED-mic -1 when the audio XPC wedges.)
 - HUD CT measurement parity is shim-side by construction; if Blood-side
   measurement is ever required, port `CTFramesetterSuggestFrameSize`
   inputs (15 pt medium, 496 pt measure) into hud_state.
+
+## Performance (PR6, 2026-12-29)
+
+Method: interleaved A/B (round-robin, 2 warmups discarded, fresh
+processes, errors counted = 0 throughout; every run rc-checked),
+statistical benchmark discipline (limiter named per measurement below;
+a gap inside spread is not a win). Same fixture `HOME` for both sides;
+bench walls are the printed `wall=` lines (3 s cold sleep excluded);
+inference runs the identical `libtranscribe.a` on both sides.
+
+`--history 2` process start (n=11/round, 3 rounds, ms):
+
+| config | median | range | spread |
+|---|---|---|---|
+| blood default | 5.27 / 5.31 / 5.52 | 5.11–5.86 / 4.98–5.95 / 4.87–8.86 | 0.75 / 0.96 / 4.00 |
+| blood `--opt=3` | 5.29 | 4.92–5.78 | 0.86 |
+| blood `--opt=3 --lto=full` | 5.24 | 5.03–6.11 | 1.08 |
+| blood stripped | 5.35 | 5.12–6.01 | 0.90 |
+| upstream vox | 5.08 / 5.21 / 5.19 | 4.78–5.94 / 4.92–5.91 / 4.76–7.72 | 1.16 / 0.99 / 2.96 |
+
+Verdict: inconclusive — every gap (≤0.44 ms) is inside spread. Limiter:
+dyld + the identical 17-framework closure both binaries link (`otool -L`
+sets match; `DYLD_PRINT_LIBRARIES` closures byte-identical in count;
+STOP-frozen `sample` catches both inside shared framework initializers;
+trivial floor `/usr/bin/true` ≈ 2.2 ms). Blood's own `__init_offsets`:
+10 entries vs upstream 8 — no eager engine/GUI init on the `--history`
+path (`main.blood` checks `--history` first and returns). Chosen config:
+default build flags (Makefile `BLOOD_BUILD_FLAGS`, empty); `make
+blood-app` strips the assembled binary. Sizes: default 9,947,914 B,
+`--opt=3` 9,947,845 B, `--opt=3 --lto=full` 9,845,565 B, stripped
+9,941,808 B, upstream 10,480,192 B. `.app` codesign verify ok.
+
+Bench walls (printed `wall=` ms, interleaved ×3 invocations = 9 runs;
+same `libtranscribe.a` — inference is library-bound, no win claimed):
+
+| mode | blood median (range) | upstream median (range) |
+|---|---|---|
+| `--bench` final | 117.46 (114.96–122.89) | 115.70 (115.17–120.65) |
+| `--bench-cold` final | 166.97 (148.74–177.85) | 158.60 (144.66–192.18) |
+
+Verdict: parity within spread on both. Limiter: `libtranscribe.a`
+inference (enc ≈ 90 ms of each wall) plus ggml-metal shader-compile
+variance in process wall time (excluded from wall= comparisons).
+
+PR6 fixes shipped (structural, not wall-claimed): the ANE prewarm hook
+never resolved in the Blood binary — shim `dlsym(RTLD_DEFAULT)` found
+nothing (no reference pulled `model.cpp.o`'s entry from the archive;
+absent from symtab and export trie), so every prewarm took the silent-run
+fallback and `prewarm_sync` ran it twice. Now: strong Blood FFI reference
+to `transcribe_parakeet_prewarm_ane` pulls the member (verified `t` in
+`--symbols` build; shim disasm tail-calls it directly), shim keeps weak+
+dlsym fallback, `silent_run` runs the buffer once (upstream vox.mm:
+721-727 shape), `engine.load` regains upstream's dummy warmup run
+(vox.mm:641-644). Upstream logs `prewarm(T60,ane) ~10ms` /
+`prewarm(T144,ane) ~25ms` at load; Blood's load does the same work
+silently (no vlog line — stdout/stderr parity for `--bench` is raw/final
+output + rc, verified byte-equal ×3 runs).
+
+Gate quote (PR6): `make blood-core` ok (`blood check` ok; `blood test`
+picked=98 passed=98; `blood lint` rc0, advice only); smokes: `--history`
+fixture rc0 byte-equal, `--bench` missing rc1 exact, `--bench dots.wav`
+rc0 raw/final equal to baseline, `--shim-probe2` rc0
+`rec_after_down=true hud_rec=true rec_after_up=false`, GUI alive at 3 s
+(rc124), `make blood-app` codesign verify ok. No behavior changes beyond
+the prewarm-path parity above.

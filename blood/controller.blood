@@ -294,7 +294,7 @@ pub fn paste_last_pure(move st: CtrlState) -> (CtrlState, Option<str>) {
 // Engine worker loop body (vox.mm:775-944 adapted): one owner task runs
 // run_once; live snapshots ride the shim snapshot copy-out; settled reuse
 // short-circuits the final run. Jobs carry already-stopped PCM.
-pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs } {
+pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } {
     let wmain = {
         let taken = std.hot.try_box_take<CtrlState>(handle)
         let .Some(st0) = taken else { return 4u8 }
@@ -318,7 +318,7 @@ pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, h
     out
 }
 
-pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs } fails { std.Malformed } {
+pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     let taken0 = std.hot.try_box_take<CtrlState>(handle)
     let .Some(st0) = taken0 else { return 4u8 }
     let cfg_snap = st0.cfg.clone()

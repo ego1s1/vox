@@ -220,15 +220,20 @@ fn now_line(msg: str) -> str needs { std.sys.Clock } {
     vox.log.vlog_line(msg.clone())
 }
 
-// ANE prewarm seam (vox.mm:716): shim resolves the weak transcribe symbol
-// via dlsym; false means absent and the caller runs a silent buffer.
-pub fn prewarm_ane(session: vox.transcribe_svc.SessionHandle, long_bucket: bool) -> bool needs { Prewarmer } {
+// ANE prewarm seam (vox.mm:716): direct FFI call (strong ref pulls
+// model.cpp.o; PR6 measured the old shim dlsym never resolved). The shim
+// vox_prewarm_ane weak+dlsym fallback stays for other callers/tests.
+pub fn prewarm_ane(session: vox.transcribe_svc.SessionHandle, long_bucket: bool) -> bool needs { Prewarmer, vox.transcribe_svc.Transcribe } {
+    let ok = vox.transcribe_svc.Transcribe.parakeet_prewarm_ane(session, long_bucket)
+    if ok {
+        return true
+    }
     Prewarmer.vox_prewarm_ane(vox.transcribe_svc.SessionHandle.raw_addr(session), long_bucket)
 }
 
 // Double-wake prewarm (vox.mm:709-733): force gate, ANE call, second call
 // on double wake, silent-run fallback. Returns elapsed ms for logging.
-pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool, force: bool, double_wake: bool, has_run: bool, last_run_ns: i64) -> i64 needs { vox.transcribe_svc.Transcribe, Prewarmer, std.sys.Clock } {
+pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool, force: bool, double_wake: bool, has_run: bool, last_run_ns: i64) -> i64 needs { vox.transcribe_svc.Transcribe, Prewarmer, std.sys.Clock, std.sys.Stdio } {
     if !force && has_run {
         let since = (mono_ns() - last_run_ns) / 1000000
         if since < 900 {
@@ -241,20 +246,26 @@ pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool
         let _ = prewarm_ane(session, long_bucket)
     }
     if !ok {
-        if long_bucket {
-            vox.engine.silent_run(session, 80000, true)
-        } else {
-            vox.engine.silent_run(session, 24000, false)
-        }
-        // silent_run already tried the hook; a second silent buffer is the
-        // upstream transcribe_run fallback with timestamps=NONE.
+        // Upstream fallback is ONE silent transcribe_run (vox.mm:721-727).
+        // PR6: the old code called silent_run twice here, and silent_run
+        // itself re-tried the (unresolvable) ANE hook before each run, so
+        // a cold prewarm paid up to 2 full silent inferences where upstream
+        // pays the ANE call or one inference. silent_run now runs the
+        // buffer directly once (its hook attempt is prewarm_ane above).
         if long_bucket {
             vox.engine.silent_run(session, 80000, true)
         } else {
             vox.engine.silent_run(session, 24000, false)
         }
     }
-    (mono_ns() - t0) / 1000000
+    let elapsed_ms = (mono_ns() - t0) / 1000000
+    // Upstream vlog (vox.mm:731): prewarm(T60|T144,ane|full[x2]) Nms.
+    let bucket = if long_bucket { "T144" } else { "T60" }
+    let kind = if ok { "ane" } else { "full" }
+    let wake = if ok && double_wake { "x2" } else { "" }
+    let msg = "prewarm($bucket,$kind$wake) ${elapsed_ms}ms"
+    let _ = try std.sys.Stdio.write_err_bytes(now_line(msg.clone()).clone())
+    elapsed_ms
 }
 
 // --bench / --bench-cold parity (vox.mm:2802-2839): wav fail rc1 plain

@@ -168,3 +168,26 @@ blood-bench-check:
 		sed 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9] /TS /' /tmp/vox-s3.err > /tmp/vox-s3n.err && \
 		sed 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9] /TS /' /tmp/vox-b3.err > /tmp/vox-b3n.err && \
 		diff /tmp/vox-s3n.err /tmp/vox-b3n.err && echo "blood-bench-check: PASS (stderr shapes match baseline)"
+
+# --- Blood PR6 (perf parity: chosen build config + .app assembly) ---
+# PR6 measured (2026-12-29, interleaved A/B, n=11 --history; see
+# blood/README.md "Performance (PR6)"): default / --opt=3 / --opt=3
+# --lto=full / stripped are statistically indistinguishable on --history
+# (~5.2-5.5 ms median, spread ~1-4 ms; dyld + the shared 17-framework
+# closure dominate). Ship the DEFAULT build flags (no --opt/--lto: fewer
+# moving parts, identical measured startup); strip is applied to the
+# assembled .app binary (saves ~6 KB, codesign verified). BLOOD_BUILD_FLAGS
+# is the single documented knob if a future toolchain changes the verdict.
+BLOOD_BUILD_FLAGS ?=
+BLOOD_APP         ?= /tmp/VoxBlood.app
+
+.PHONY: blood-app
+blood-app:
+	@cd blood && "$(BLOOD_TOOLCHAIN)" build $(BLOOD_BUILD_FLAGS) -o ./vox-blood-bin
+	@rm -rf "$(BLOOD_APP)" && mkdir -p "$(BLOOD_APP)/Contents/MacOS" "$(BLOOD_APP)/Contents/Resources"
+	@cp "$(BLOOD_BIN)" "$(BLOOD_APP)/Contents/MacOS/vox"
+	@cp Info.plist "$(BLOOD_APP)/Contents/Info.plist"
+	@cp AppIcon.icns "$(BLOOD_APP)/Contents/Resources/AppIcon.icns"
+	@strip "$(BLOOD_APP)/Contents/MacOS/vox" || true
+	@codesign --force --sign - --identifier com.local.vox "$(BLOOD_APP)" && codesign --verify --verbose "$(BLOOD_APP)"
+	@ls -lh "$(BLOOD_APP)/Contents/MacOS/vox"
