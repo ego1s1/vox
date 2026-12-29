@@ -29,14 +29,16 @@ toolchain binary, and `blood check` also passes with PATH blood +
 | `engine.blood` | `vox.engine` | load/free/run_once + silent-run prewarm fallback (vox.mm:610-773) |
 | `tap.blood` | `vox.tap` | Pure Fn-tap FSM `tap_step` (vox.mm:2006-2098) |
 | `session.blood` | `vox.session` | Pure gates: PCM drop (vox.mm:2619-2627), settled reuse (889, 927-932), live cadence (812-863) |
+| `menu.blood` | `vox.menu` | Pure menu decision list (vox.mm:2716-2788): header/history-top5/toggles/quit, apply_toggle, copy_target |
 | `hud_state.blood` | `vox.hud_state` | Pure HUD springs `step`/`begin_*` (vox.mm:1485-1703) |
 | `controller.blood` | `vox.controller` | Session sequencing, engine worker, deliver path, shim `@export` hooks |
 | `shim/vox_shim.{h,mm}` | C ABI | Tap trampoline, AudioQueue recorder, AX detect, paste, blips, HUD panel + full drawRect (vox.mm:1705-1956), dlsym prewarm |
 
 Tests: `config_tests` (12), `history_tests` (5), `text_tests` (10),
-`wav_tests` (5), `transcribe_tests` (11), `main_tests` (7 incl. C layout
-sizes 32/56/152), `tap_tests` (13), `hud_state_tests` (13),
-`session_tests` (7), `seam_tests` (2, PR4b). Total 85 picked.
+`wav_tests` (5), `transcribe_tests` (11), `main_tests` (8 incl. C layout
+sizes 32/56/152 + transcribe params 32/24/144/24), `tap_tests` (13),
+`hud_state_tests` (13), `session_tests` (13, incl. cadence decisions),
+`seam_tests` (2, PR4b), `menu_tests` (6). Total 98 picked.
 
 ## Seams
 
@@ -108,20 +110,31 @@ sizes 32/56/152), `tap_tests` (13), `hud_state_tests` (13),
    expected/upstream-parity). The callback→Blood chain itself is proven
    live via the synthetic trampoline; end-to-end with a real keypress
    still wants a trusted run to observe.
-2. **Vocabulary bias fail-closed**: non-empty vocab needs a `const
-   char**` address; 0.0.26 exposes no slice-address helper, so
-   `run_once` returns `.None` (empty text) rather than passing a
-   dangling pointer. Default config vocab is empty; bench parity
-   unaffected. Fix = shim helper.
-3. **Menu bar / config toggles**: `show_menu_bar` menu UI and toggle
-   actions are not ported (config load/save primitives are). Status
-   item creation lives shim-side only if enabled later.
-4. **Live transcript cadence**: worker implements job/settle paths and
-   the bucket tables (`session.blood`); the periodic live-snapshot
-   timer branch (vox.mm:823-849) runs at idle-wait cadence, not the
-   exact 80/180/550 ms period table under load. HUD `vox_on_live`
-   currently records level only; live text push uses
-   `vox_hud_set_text` from the deliver path.
+2. **Vocabulary bias (FIXED, PR5)**: `run_once` copies vocab words into
+   the shim single-slot arena (`vox_vocab_begin/free`, NUL-joined blob —
+   `[CStr]` slice marshaling is offset-shifted on 0.0.26, probed) and
+   passes the address as `RunParams.vocabulary` for one `transcribe_run`.
+   Empty vocab passes 0/0. `--vocab-probe` proves two sequential lists.
+   `transcribe_run` itself now binds `@ptr [f32]` (bare `[f32]` shifts
+   args: C saw pcm=24000 — the bench SIGSEGV at 0x5dc0; fixed, bench
+   raw/final byte-equal to baseline ×3).
+3. **Menu bar / toggles (FIXED, PR5)**: status item created at
+   `vox_app_run` iff `show_menu_bar` (vox.mm:2117-2119; runtime flips
+   need relaunch, upstream-parity). Blood `menu_state` decides items;
+   shim renders (`vox_menu_set_items`). Toggle/copy/quit call Blood
+   `@export`s (`vox_on_menu_toggle/copy/quit`). REMAINS: toggle
+   persistence from the live export seam (exports cannot carry
+   Env/Fs — `hook_menu_toggle` persists, the live export flips +
+   re-renders in-box); Open-config/Reload items render disabled
+   (no export bound); icon active/ready state is not driven from
+   Blood yet (launch-ready icon only).
+4. **Live transcript cadence (FIXED, PR5)**: `cadence_decide` mirrors
+   vox.mm:812-863 exactly (tables + kill 60s/12s + early/idle prewarm
+   + wait arithmetic, unit-tested); the worker periodic branch runs
+   it with `WaitFlag.wait_timeout(wait_ms)`, fetches gated snapshots,
+   and pushes changed live text via `vox_hud_set_text` on the emit
+   gate (vox.mm:885-895). Shim `vox_audio_stop`/blip are now bounded/
+   async (headless XPC wedges sample-verified) so probe2 exits rc0.
 5. **No `-Wl,-ObjC`** (unavailable in Blood Link); symbols resolve
    without it on this host.
 6. **History append** is synchronous in the worker (upstream detaches a
@@ -150,25 +163,26 @@ cp AppIcon.icns /tmp/VoxBlood.app/Contents/Resources/AppIcon.icns
 codesign --force --sign - --identifier com.local.vox /tmp/VoxBlood.app
 ```
 
-Gate quote (this branch, toolchain binary, PR4b): `blood check` ok;
-`blood test` picked=85 passed=85; `blood lint` 0 warnings (advice only,
-pre-existing); `blood build` ok (9.9 MB); smokes: `--history 2` rc0,
-`--bench` missing/bad wav rc1 exact (`vox: failed to load wav`),
-`--shim-probe` rc0 `tap=false audio=true ... synthetic=true target=1`,
-`--shim-probe2` rc0 `probe2 tramp_down=0 rec_after_down=true
-hud_rec=true tramp_up=0 rec_after_up=false tap_install=false`, GUI
-alive at 3 s timeout (rc124).
+Gate quote (this branch, toolchain binary, PR5): `blood check` ok;
+`blood test` picked=98 passed=98; `blood lint` 0 warnings; `blood
+build` ok (9.5 MB, 9947850 B); smokes: `--history 2` rc0, `--bench`
+missing wav rc1 exact, `--bench dots.wav` rc0 raw/final byte-equal to
+baseline ×3 (wall ~116 ms), `--bench-cold` rc0, `--vocab-probe` rc0,
+`--menu-probe` rc0 (16/16), `--shim-probe2` rc0
+`rec_after_down=true hud_rec=true rec_after_up=false`, GUI alive at
+3 s (rc124), `.app` codesign verify ok. (`--shim-probe` audio leg is
+headless-dependent: BLOCKED-mic -1 when the audio XPC wedges.)
 
 ## Follow-ups
 
 - Live tap/HUD end-to-end verification with Accessibility + mic grants
   (trusted run; seam itself is probe2+seam_tests proven).
-- Menu-bar status item + toggle actions wired to
-  `save_config_toggles` (vox.mm:2659-2788).
-- Live cadence timer exactness (deviation 4) + `vox_on_live` text push.
-- Vocabulary shim helper (deviation 2).
-- Models-gated full `--bench` (needs 1.7 GB models; error paths are
-  proven, inference path compiles/runs to the load gate).
+- Live-export toggle persistence (needs an Env/Fs-capable seam or a
+  Blood-owned worker drain for menu actions; pure path proven).
+- Icon active/ready updates from Blood (vox.mm:2293-2307 states).
+- Open-config/Reload menu actions (same Env/Fs seam).
+- Title truncation is byte-based (54 B + ellipsis); upstream cuts at
+  composed-character boundaries (vox.mm:2742-2747).
 - HUD CT measurement parity is shim-side by construction; if Blood-side
   measurement is ever required, port `CTFramesetterSuggestFrameSize`
   inputs (15 pt medium, 496 pt measure) into hud_state.

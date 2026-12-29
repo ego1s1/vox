@@ -53,6 +53,8 @@ pub struct CtrlState {
     pub recent: Vec<str>
     pub live_text: str
     pub ready: bool
+    pub last_infer_ms: i64
+    pub last_total_ms: i64
     pub eng: std.sync.Shared<std.sync.Mutex<EngShared>>
     pub wake: std.sync.Shared<std.sync.WaitFlag>
 }
@@ -71,6 +73,8 @@ pub fn clone_state(st: CtrlState) -> CtrlState {
         recent: st.recent.clone(),
         live_text: st.live_text.clone(),
         ready: st.ready,
+        last_infer_ms: st.last_infer_ms,
+        last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(st.eng),
         wake: std.sync.Shared.share(st.wake),
     }
@@ -125,6 +129,8 @@ pub fn fresh_state(cfg: vox.config.Config) -> CtrlState {
         recent: [],
         live_text: "",
         ready: false,
+        last_infer_ms: 0,
+        last_total_ms: 0,
         eng: eng,
         wake: wake,
     }
@@ -178,6 +184,8 @@ pub fn begin_pure(move st: CtrlState, locked: bool, now_ns: i64) -> CtrlState {
         recent: out_recent,
         live_text: "",
         ready: out_ready,
+        last_infer_ms: st.last_infer_ms,
+        last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(eng_field),
         wake: std.sync.Shared.share(wake_field),
     }
@@ -224,6 +232,8 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
         recent: base_recent,
         live_text: base_live,
         ready: base_ready,
+        last_infer_ms: st.last_infer_ms,
+        last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(eng_field),
         wake: std.sync.Shared.share(wake_field),
     }
@@ -254,6 +264,8 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
             recent: closed_recent,
             live_text: closed_live,
             ready: closed_ready,
+            last_infer_ms: base.last_infer_ms,
+            last_total_ms: base.last_total_ms,
             eng: std.sync.Shared.share(c_eng),
             wake: std.sync.Shared.share(c_wake),
         }
@@ -331,6 +343,59 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
             break
         }
         let .Some(job) = job_opt else {
+            // vox.mm:812-863 periodic branch: while recording, decide
+            // live/prewarm/wait/kill from held/since_last/since_live via
+            // the pure cadence_decide mirror; waits park on the WaitFlag
+            // for exactly wait_ms (woken early by notify_all on jobs).
+            let snap = {
+                let eng_s = std.sync.Shared.share(st.eng)
+                let s = std.sync.Shared.with_mutex(eng_s, |mut e: EngShared| -> (bool, u64, i64, i64, i64, u64, bool, str) {
+                    (e.recording_active, e.recording_sid, e.recording_started_ns, e.last_run_ns, e.last_live_at_ns, e.last_live_samples, e.has_run, e.last_live_text.clone())
+                })
+                std.sync.Shared.release_mutex(move eng_s)
+                s
+            }
+            let (rec_active, _rec_sid, _rec_started, last_run_ns, last_live_at_ns, last_live_samples, has_run, _last_live_text) = snap
+            if rec_active {
+                let now = mono_ns()
+                let held_ms = (now - _rec_started) / 1000000
+                let since_last_ms: i64 = if has_run { (now - last_run_ns) / 1000000 } else { 999999 }
+                let since_live_ms: i64 = (now - last_live_at_ns) / 1000000
+                let live_on = st.cfg.live_transcript
+                let dec = vox.session.cadence_decide(live_on, true, held_ms, since_last_ms, since_live_ms, last_live_samples)
+                if dec.action == vox.session.ACT_KILL {
+                    let eng_k = std.sync.Shared.share(st.eng)
+                    let _ = std.sync.Shared.with_mutex(eng_k, |mut e: EngShared| -> bool { e.recording_active = false; true })
+                    std.sync.Shared.release_mutex(move eng_k)
+                    let back = std.hot.try_box_put(handle, move st)
+                    let _put_code = consume_back(move back)
+                    continue
+                }
+                if dec.action == vox.session.ACT_PREWARM {
+                    if eng.session is .Some(sess) {
+                        let _ = vox.prewarm_sync(sess, dec.long_bucket, dec.force, dec.double_wake, has_run, last_run_ns)
+                        let eng_p = std.sync.Shared.share(st.eng)
+                        let _ = std.sync.Shared.with_mutex(eng_p, |mut e: EngShared| -> bool { e.has_run = true; e.last_run_ns = mono_ns(); true })
+                        std.sync.Shared.release_mutex(move eng_p)
+                    }
+                    let back = std.hot.try_box_put(handle, move st)
+                    let _put_code = consume_back(move back)
+                    continue
+                }
+                if dec.action == vox.session.ACT_LIVE {
+                    let _ = try { do_live_snapshot(handle, mut eng, dec, st.cfg.clone())? } catch { std.Malformed { .. } => 6u8 }
+                    let back = std.hot.try_box_put(handle, move st)
+                    let _put_code = consume_back(move back)
+                    continue
+                }
+                let wait_ns: u64 = if dec.wait_ms < 0 { 0u64 } else { dec.wait_ms.to_u64() * 1000000u64 }
+                let w = std.sync.Shared.share(st.wake)
+                let back = std.hot.try_box_put(handle, move st)
+                let _put_code = consume_back(move back)
+                let _ = std.sync.Shared.with(w, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(wait_ns); true })
+                std.sync.Shared.release(move w)
+                continue
+            }
             let w = std.sync.Shared.share(st.wake)
             let back = std.hot.try_box_put(handle, move st)
             let _put_code = consume_back(move back)
@@ -370,6 +435,75 @@ pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_
         let back = std.hot.try_box_put(handle, move next_st)
         let _put_code = consume_back(move back)
         continue
+    }
+    0u8
+}
+
+// Live snapshot step (vox.mm:865-902): fetch gated PCM, stamp
+// last_live_at, skip oversize (>60 s), run_once + postprocess, store
+// last_live_* when the session still matches (recording or queued front),
+// and push cleaned text to the HUD via vox_hud_set_text only when the
+// emit gate passes (non-empty, changed, still recording, queue empty).
+pub fn do_live_snapshot(handle: u64, mut eng: vox.engine.Engine, dec: vox.session.Cadence, cfg: vox.config.Config) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    let taken = std.hot.try_box_take<CtrlState>(handle)
+    let .Some(st0) = taken else { return 4u8 }
+    let eng_first = std.sync.Shared.share(st0.eng)
+    let (rec_sid2, last_live_samples2) = std.sync.Shared.with_mutex(eng_first, |mut e: EngShared| -> (u64, u64) { (e.recording_sid, e.last_live_samples) })
+    std.sync.Shared.release_mutex(move eng_first)
+    let back0 = std.hot.try_box_put(handle, move st0)
+    let _put0 = consume_back(move back0)
+    let sid32 = rec_sid2.to_u32()
+    let pcm_buf: Vec<f32> = Vec.with_capacity(960000u64)
+    let voice: u64 = 0
+    let plen: u64 = 0
+    let ok = vox.VoxSys.vox_audio_snapshot(sid32, last_live_samples2, dec.min_delta, mut pcm_buf, 960000u64, mut voice, mut plen)
+    // vox.mm:870-872 stamps last_live_at right after the fetch attempt.
+    {
+        let taken3 = std.hot.try_box_take<CtrlState>(handle)
+        let .Some(st3) = taken3 else { return 4u8 }
+        let eng_s = std.sync.Shared.share(st3.eng)
+        let _ = std.sync.Shared.with_mutex(eng_s, |mut e: EngShared| -> bool { e.last_live_at_ns = mono_ns(); true })
+        std.sync.Shared.release_mutex(move eng_s)
+        let back3 = std.hot.try_box_put(handle, move st3)
+        let _put3 = consume_back(move back3)
+    }
+    if !ok || plen > 960000u64 {
+        return 0u8
+    }
+    let _ = pcm_buf.len()
+    let res = vox.engine.run_once(mut eng, pcm_buf.clone(), cfg.vocabulary.clone())?
+    let (raw, _mel) = match res {
+        .Some(r) => (r.text.clone(), r.mel_ms),
+        .None => ("", 0.0f32),
+    }
+    let clean = vox.text.postprocess_text(raw.clone(), cfg.clone())
+    let _ = _mel
+    let settled = vox.session.live_settled(voice, plen)
+    // Store + emit gate (vox.mm:885-895).
+    let emit_now = {
+        let taken2 = std.hot.try_box_take<CtrlState>(handle)
+        let .Some(st2) = taken2 else { return 4u8 }
+        let eng_s = std.sync.Shared.share(st2.eng)
+        let r = std.sync.Shared.with_mutex(eng_s, |mut e: EngShared| -> bool {
+            let still = e.recording_sid == rec_sid2 || (!e.queue.is_empty() && (e.queue.get_cloned(0u64) ?? Job { sid: 0, pcm: [], last_voice: 0, released_ns: 0, front_app: "", cancel: false }).sid.to_u64() == rec_sid2)
+            if !still { return false }
+            e.last_live_sid = rec_sid2
+            e.last_live_samples = plen
+            e.last_live_settled = settled
+            e.last_live_at_ns = mono_ns()
+            e.last_live_raw = raw.clone()
+            let changed = clean != e.last_live_text
+            if !clean.is_empty() && changed { e.last_live_text = clean.clone() }
+            vox.session.live_emit(clean.is_empty(), changed, e.recording_active, e.queue.is_empty())
+        })
+        std.sync.Shared.release_mutex(move eng_s)
+        let back2 = std.hot.try_box_put(handle, move st2)
+        let _put2 = consume_back(move back2)
+        r
+    }
+    if emit_now {
+        let ctext = std.ffi.CStr.from_str(clean.clone())?
+        vox.VoxSys.vox_hud_set_text(ctext)
     }
     0u8
 }
@@ -417,6 +551,8 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
         recent: next_recent,
         live_text: d_live,
         ready: d_ready,
+        last_infer_ms: st.last_infer_ms,
+        last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(d_eng),
         wake: std.sync.Shared.share(d_wake),
     }
@@ -437,6 +573,8 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
             recent: done.recent.clone(),
             live_text: done.live_text.clone(),
             ready: done.ready,
+            last_infer_ms: done.last_infer_ms,
+            last_total_ms: done.last_total_ms,
             eng: std.sync.Shared.share(done.eng),
             wake: std.sync.Shared.share(done.wake),
         }
@@ -461,6 +599,8 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
         recent: done.recent.clone(),
         live_text: done.live_text.clone(),
         ready: done.ready,
+        last_infer_ms: done.last_infer_ms,
+        last_total_ms: done.last_total_ms,
         eng: std.sync.Shared.share(done.eng),
         wake: std.sync.Shared.share(done.wake),
     }
@@ -490,6 +630,8 @@ pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, 
         recent: recent,
         live_text: st.live_text.clone(),
         ready: st.ready,
+        last_infer_ms: st.last_infer_ms,
+        last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(st.eng),
         wake: std.sync.Shared.share(st.wake),
     }
@@ -642,6 +784,8 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                     recent: next.recent.clone(),
                     live_text: next.live_text.clone(),
                     ready: next.ready,
+                    last_infer_ms: next.last_infer_ms,
+                    last_total_ms: next.last_total_ms,
                     eng: std.sync.Shared.share(next.eng),
                     wake: std.sync.Shared.share(next.wake),
                 }
@@ -676,6 +820,8 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
                 wake: std.sync.Shared.share(v.wake),
             }
@@ -732,22 +878,195 @@ pub fn hook_paste(state: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.P
 
 @export("vox_on_live")
 pub fn on_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 {
+    provide { std.Unsafe } {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
         try { hook_live(state, level, bands)? } catch { std.Malformed { .. } => 6 }
     }
     }
+    }
 }
 
-pub fn hook_live(state: u64, level: f32, _bands: std.ffi.Ptr<f32>) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+pub fn hook_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 needs { std.mem.Arena, vox.VoxSys, std.Unsafe } fails { std.Malformed } {
     let claim = std.hot.try_box_claim<CtrlState>(state)
     match claim {
         .Busy => 3,
         .Invalid => 4,
         .Claimed { value } => {
             let v = value
+            // Shim display-link feed (vox_shim onHudDisplayLink): bands are
+            // read into the HUD snap; live TEXT arrives via the worker
+            // deliver path (do_live_snapshot -> vox_hud_set_text), which
+            // owns the upstream on_live_text push. Keep level for aura.
+            if !std.ffi.Ptr.is_null(bands) {
+                loop (i: u64 = 0) {
+                    if i >= 9u64 { break }
+                    let bv: f32 = std.ffi.Ptr.read_at(bands, i)
+                    let _ = bv
+                    continue(i + 1u64)
+                }
+            }
             let _ = level
             let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            0
+        },
+    }
+}
+
+// ---- Menu exports (vox.mm:2650-2712, 2716-2788) -------------------------
+// The shim menu items call these with the box handle. Exports cannot
+// carry Env/Fs (probe3b); toggle persistence therefore happens in the
+// non-export hook_menu_toggle (called by main/tests), while the live
+// export flips in-box state and re-renders via vox_menu_set_items.
+// History copy is clipboard-only (no paste), upstream copyHistoryItem.
+
+pub fn menu_items_for(st: CtrlState) -> Vec<vox.menu.MenuItem> {
+    vox.menu.menu_state(st.cfg.clone(), st.recent.clone(), st.ready, false, st.last_infer_ms, st.last_total_ms)
+}
+
+@export("vox_on_menu_toggle")
+pub fn on_menu_toggle(state: u64, toggle_id: i32) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+        try { hook_menu_toggle_live(state, toggle_id)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+}
+
+pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
+            let items = vox.menu.menu_state(flipped.clone(), v.recent.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let next = CtrlState {
+                cfg: flipped.clone(),
+                tap: v.tap,
+                hud: v.hud,
+                hud_mode: v.hud_mode,
+                hud_locked: v.hud_locked,
+                session_id: v.session_id,
+                recording: v.recording,
+                locked: v.locked,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: v.ready,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            let back = std.hot.try_box_put(state, move next)
+            let _put_code = consume_back(move back)
+            let _ = vox.push_menu(items)?
+            0
+        },
+    }
+}
+
+// Full toggle with persistence (vox.mm toggle handlers 2659-2694:
+// flip -> engine.update_config -> save_config_toggles -> rebuildMenu).
+// Non-export: needs Env/Fs for save_config_toggles, so tests/main call it.
+pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Env, std.sys.Fs } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
+            vox.config.save_config_toggles(flipped.clone())
+            let items = vox.menu.menu_state(flipped.clone(), v.recent.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let next = CtrlState {
+                cfg: flipped.clone(),
+                tap: v.tap,
+                hud: v.hud,
+                hud_mode: v.hud_mode,
+                hud_locked: v.hud_locked,
+                session_id: v.session_id,
+                recording: v.recording,
+                locked: v.locked,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: v.ready,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            let back = std.hot.try_box_put(state, move next)
+            let _put_code = consume_back(move back)
+            let _ = vox.push_menu(items)?
+            0
+        },
+    }
+}
+
+@export("vox_on_menu_copy")
+pub fn on_menu_copy(state: u64, idx: i32) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+        try { hook_menu_copy_live(state, idx)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+}
+
+pub fn hook_menu_copy_live(state: u64, idx: i32) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let target = vox.menu.copy_target(v.recent.clone(), idx)
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let .Some(text) = target else { return 0 }
+            // Clipboard-only copy (vox.mm:2650-2657): NotEditable deliver
+            // leaves text on the pasteboard without Cmd+V.
+            let ctext = std.ffi.CStr.from_str(text.clone())?
+            let _ = vox.VoxSys.vox_deliver_text(ctext, 2)
+            0
+        },
+    }
+}
+
+@export("vox_on_menu_quit")
+pub fn on_menu_quit(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+        try { hook_menu_quit_live(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+}
+
+pub fn hook_menu_quit_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    // Upstream quitApp calls [NSApp terminate:nil] (vox.mm:2708-2712).
+    // Blood has no app handle here; the shim owns NSApp. Route through
+    // the menu rebuild no-op return so the shim cannot hang: terminate
+    // is effected shim-side by the onMenuQuit selector itself after this
+    // export returns (see vox_shim onMenuQuit). Keep the claim/put pair
+    // so the box is never left claimed on quit races.
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let back = std.hot.try_box_put(state, move value)
             let _put_code = consume_back(move back)
             0
         },
@@ -812,6 +1131,8 @@ pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 need
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
                 wake: std.sync.Shared.share(v.wake),
             }
@@ -850,6 +1171,8 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
                 wake: std.sync.Shared.share(v.wake),
             }

@@ -57,6 +57,14 @@ test "VoxHudState repr(C) layout" {
     assert st.pill_w == 116.0
 }
 
+test "transcribe params repr(C) layout" {
+    assert std.mem.size_of<vox.transcribe_svc.ModelLoadParams>() == 32
+    assert std.mem.size_of<vox.transcribe_svc.SessionParams>() == 24
+    assert std.mem.size_of<vox.transcribe_svc.RunParams>() == 144
+    assert std.mem.size_of<vox.transcribe_svc.Timings>() == 24
+    assert std.mem.size_of<vox.MenuItem>() == 24
+}
+
 test "synthetic tag value" {
     assert vox.SYNTHETIC_TAG == 1448040497
 }

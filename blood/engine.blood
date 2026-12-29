@@ -110,20 +110,38 @@ pub fn session_raw(e: Engine) -> u64 {
 // Pads <8000 samples with zeros (vox.mm L737-739), timestamps=NONE, flashes
 // timings, then copies full_text immediately (borrowed session-owned ptr,
 // invalid after next run/free) and trims (vox.mm trim_ws).
-// Vocabulary: empty vocab (the --bench default config) passes null/0.
-// Non-empty vocab needs a CStr* array address; Blood 0.0.26 exposes no
-// slice-data-address helper (probed: no addr_of/ptr_of in std.sig), so a
-// non-empty list fails closed to empty text rather than passing a dangling
-// pointer. PR2 bench parity only exercises the empty-vocab path.
-pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
+// Vocabulary (vox.mm:740-751): non-empty lists are copied into the shim
+// arena (vox_vocab_begin) and the returned address is passed as
+// RunParams.vocabulary for exactly this one transcribe_run call. The
+// arena is single-slot and worker-confined (see vox_shim.h); run_once
+// owns the engine session, so calls are serialized by the single worker.
+// Empty vocab passes 0/0 exactly like upstream.
+pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
     let .Some(session) = e.session else { return .None }
     let buf: Vec<f32> = Vec.with_capacity(if pcm.len() < 8000 { 8000 } else { pcm.len() })
     for x in pcm { buf.push(x) }
     while buf.len() < 8000 { buf.push(0.0) }
     let rp = vox.transcribe_svc.run_params()
     rp.timestamps = vox.transcribe_svc.Timestamps.None
-    if !vocabulary.is_empty() { return .None }
+    if !vocabulary.is_empty() {
+        let vaddr = vox.begin_vocab(vocabulary)?
+        if vaddr > 0u64 {
+            rp.vocabulary = vaddr
+            rp.n_vocabulary = vocabulary.len().to_i32()
+        }
+        // vocab buffer must outlive transcribe_run (vox.mm:740-751):
+        // keep the copies alive to the end of this fn after the run.
+        let _keep = vocabulary.clone()
+        let st = vox.transcribe_svc.Transcribe.run(session, buf, buf.len().to_i32(), rp)
+        vox.end_vocab()
+        let _ = _keep
+        return try { finish_run(session, st)? } catch { std.Malformed { .. } => .None }
+    }
     let st = vox.transcribe_svc.Transcribe.run(session, buf, buf.len().to_i32(), rp)
+    try { finish_run(session, st)? } catch { std.Malformed { .. } => .None }
+}
+
+fn finish_run(session: vox.transcribe_svc.SessionHandle, st: vox.transcribe_svc.Status) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
     let tm = vox.transcribe_svc.timings()
     let tst = vox.transcribe_svc.Transcribe.get_timings(session, mut tm)
     let mel: f32 = 0.0

@@ -1,0 +1,139 @@
+namespace vox.menu_tests
+
+fn cfg_with(minp: bool, lower: bool, fillers: bool, live: bool, sounds: bool) -> vox.config.Config {
+    vox.config.Config {
+        model_path: "/m.gguf",
+        ane_dir: "/ane",
+        mic_uid: "BuiltInMicrophoneDevice",
+        minimal_punctuation: minp,
+        lowercase: lower,
+        clean_fillers: fillers,
+        sounds: sounds,
+        sound_volume: 0.35,
+        double_tap_lock: true,
+        live_transcript: live,
+        show_menu_bar: true,
+        vocabulary: [],
+        replacements: [],
+    }
+}
+
+fn item_at(items: Vec<vox.menu.MenuItem>, i: u64) -> vox.menu.MenuItem {
+    items.get_cloned(i) ?? vox.menu.MenuItem { title: "", kind: -99, id: -99, on: false }
+}
+
+test "menu state empty history shape" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let items = vox.menu.menu_state(cfg, [], true, true, 0, 0)
+    // header, sep, 5 toggles, sep, open, reload, sep, quit = 12
+    assert items.len() == 12u64
+    assert item_at(items.clone(), 0).title == "Vox — Ready (hold Fn)"
+    assert item_at(items.clone(), 0).kind == 0
+    assert item_at(items.clone(), 1).kind == 6
+    assert item_at(items.clone(), 2).title == "Minimal punctuation"
+    assert item_at(items.clone(), 3).title == "Lowercase"
+    assert item_at(items.clone(), 4).title == "Clean fillers (uh/um)"
+    assert item_at(items.clone(), 5).title == "Live transcript"
+    assert item_at(items.clone(), 6).title == "Sounds"
+    assert item_at(items.clone(), 7).kind == 6
+    assert item_at(items.clone(), 8).title == "Open config.json"
+    assert item_at(items.clone(), 9).title == "Reload config"
+    assert item_at(items.clone(), 10).kind == 6
+    assert item_at(items.clone(), 11).title == "Quit Vox"
+    assert item_at(items.clone(), 11).kind == 5
+}
+
+test "menu state header variants" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let loading = vox.menu.menu_state(cfg.clone(), [], false, true, 0, 0)
+    assert item_at(loading, 0).title == "Vox — Loading ANE model…"
+    let waiting = vox.menu.menu_state(cfg.clone(), [], true, false, 0, 0)
+    assert item_at(waiting, 0).title == "Vox — Waiting for Accessibility…"
+    let last = vox.menu.menu_state(cfg.clone(), [], true, true, 42, 99)
+    assert item_at(last, 0).title == "Vox — Ready (last: 42ms infer / 99ms total)"
+    // Loading outranks waiting (upstream if/else order).
+    let both = vox.menu.menu_state(cfg, [], false, false, 42, 99)
+    assert item_at(both, 0).title == "Vox — Loading ANE model…"
+}
+
+test "menu state history top five cap and truncation" {
+    let cfg = cfg_with(false, false, false, false, false)
+    let recent: Vec<str> = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+    let items = vox.menu.menu_state(cfg.clone(), recent, true, true, 0, 0)
+    // header, sep, 5 copy, sep, 5 toggle, sep, open, reload, sep, quit = 18
+    assert items.len() == 18u64
+    assert item_at(items.clone(), 2).title == "one"
+    assert item_at(items.clone(), 2).kind == 1
+    assert item_at(items.clone(), 2).id == 0
+    assert item_at(items.clone(), 6).title == "five"
+    assert item_at(items.clone(), 6).id == 4
+    assert item_at(items.clone(), 7).kind == 6
+    // Toggles carry check state from cfg (all false here).
+    assert item_at(items.clone(), 8).on == false
+    assert item_at(items.clone(), 12).on == false
+    // Long title truncated at 54 + ellipsis.
+    let long = "012345678901234567890123456789012345678901234567890123456789"
+    let items2 = vox.menu.menu_state(cfg, [long.clone()], true, true, 0, 0)
+    let t = item_at(items2.clone(), 2).title
+    assert t.len() == 57u64
+    assert t.ends_with("…")
+    assert vox.menu.truncate_title("short") == "short"
+    assert vox.menu.truncate_title(long.clone()).len() == 57u64
+}
+
+test "menu toggle flips and unknown id is no-op" {
+    let cfg = cfg_with(true, false, true, false, true)
+    let a = vox.menu.apply_toggle(cfg.clone(), 0)
+    assert a.minimal_punctuation == false
+    assert a.lowercase == false
+    let b = vox.menu.apply_toggle(cfg.clone(), 1)
+    assert b.lowercase == true
+    assert b.minimal_punctuation == true
+    let c = vox.menu.apply_toggle(cfg.clone(), 2)
+    assert c.clean_fillers == false
+    let d = vox.menu.apply_toggle(cfg.clone(), 3)
+    assert d.live_transcript == true
+    let e = vox.menu.apply_toggle(cfg.clone(), 4)
+    assert e.sounds == false
+    let u = vox.menu.apply_toggle(cfg.clone(), 99)
+    assert u.minimal_punctuation == true
+    assert u.sounds == true
+    let n = vox.menu.apply_toggle(cfg, -1)
+    assert n.lowercase == false
+}
+
+test "menu toggle persists via save_config_toggles round trip" {
+    provide { std.sys.Env.Test } {
+    provide { std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let _r = try std.sys.Fs.make_dir_all("/home/u/.config/vox")
+        assert _r.is_ok()
+        std.sys.Fs.write("/home/u/.config/vox/config.json", std.bytes.of_str("{\"model\": \"~/m.gguf\", \"custom\": 7}"))?
+        let cfg = vox.config.load_config()
+        assert cfg.minimal_punctuation == true
+        // Flip min-punct off + sounds off via menu ids, persist, reload.
+        let flipped = vox.menu.apply_toggle(cfg.clone(), 0)
+        let flipped2 = vox.menu.apply_toggle(flipped, 4)
+        vox.config.save_config_toggles(flipped2.clone())
+        let reloaded = vox.config.load_config()
+        assert reloaded.minimal_punctuation == false
+        assert reloaded.sounds == false
+        assert reloaded.lowercase == true
+        assert reloaded.model_path == "/home/u/m.gguf"
+        // Menu check state follows the persisted config.
+        let items = vox.menu.menu_state(reloaded, [], true, true, 0, 0)
+        assert item_at(items.clone(), 2).on == false
+        assert item_at(items.clone(), 6).on == false
+        assert item_at(items.clone(), 3).on == true
+    }
+    }
+}
+
+test "menu copy target bounds" {
+    let recent: Vec<str> = ["alpha", "beta"]
+    assert vox.menu.copy_target(recent.clone(), 0) == .Some("alpha")
+    assert vox.menu.copy_target(recent.clone(), 1) == .Some("beta")
+    assert vox.menu.copy_target(recent.clone(), 2) == .None
+    assert vox.menu.copy_target(recent.clone(), -1) == .None
+    assert vox.menu.copy_target([], 0) == .None
+}

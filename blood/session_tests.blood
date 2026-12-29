@@ -63,3 +63,160 @@ test "recent list is newest first capped at eight" {
     assert r2.len() == 8u64
     assert (r2.get_cloned(7) ?? "") == "7"
 }
+
+// Cadence mirror of vox.mm:812-863. Args:
+// (live_enabled, has_fetch, held_ms, since_last_ms, since_live_ms, last_live_samples).
+// Actions: 0=wait, 1=live, 2=prewarm, 3=kill (max-active).
+test "cadence max-active kill thresholds" {
+    assert vox.session.max_active_ms(true) == 60000
+    assert vox.session.max_active_ms(false) == 12000
+    // live on: exactly 60000 is not killed (strict >), 60001 is.
+    assert vox.session.cadence_decide(true, true, 60000, 0, 0, 0).action == 0u32
+    assert vox.session.cadence_decide(true, true, 60001, 0, 0, 0).action == 3u32
+    // live off: exactly 12000 is not killed, 12001 is.
+    assert vox.session.cadence_decide(false, true, 12000, 0, 0, 0).action == 0u32
+    assert vox.session.cadence_decide(false, true, 12001, 0, 0, 0).action == 3u32
+    // Kill outranks the early-prewarm branch (held<320 impossible here,
+    // but a 60s+ held with recent run action must still be kill).
+    assert vox.session.cadence_decide(true, true, 99999, 5000, 99999, 999999).action == 3u32
+}
+
+test "cadence early prewarm on fn down" {
+    // held<320 && since_last>=900 -> short, force, long=false.
+    let c1 = vox.session.cadence_decide(true, true, 100, 900, 0, 0)
+    assert c1.action == 2u32
+    assert c1.long_bucket == false
+    assert c1.force == true
+    assert c1.double_wake == false
+    // double wake only when since_last>=2000.
+    let c2 = vox.session.cadence_decide(true, true, 319, 2000, 0, 0)
+    assert c2.action == 2u32
+    assert c2.double_wake == true
+    // held==320 is NOT early (strict <): falls through to the live
+    // branch idle-prewarm (held>=240, since_live 0 < period 80 not due,
+    // !metal && since_last>=900 -> prewarm, vox.mm:843-848).
+    let c3 = vox.session.cadence_decide(true, true, 320, 900, 0, 0)
+    assert c3.action == 2u32
+    assert c3.long_bucket == false
+    // since_last==899 is NOT early either.
+    let c4 = vox.session.cadence_decide(false, false, 100, 899, 0, 0)
+    assert c4.action == 0u32
+    assert c4.wait_ms == 50
+}
+
+test "cadence live due per bucket table" {
+    // Short bucket: period 80, min_delta 1440. held>=240 && since>=80.
+    let s = vox.session.cadence_decide(true, true, 240, 0, 80, 0)
+    assert s.action == 1u32
+    assert s.period_ms == 80
+    assert s.min_delta == 1440u64
+    assert s.is_metal == false
+    assert s.is_long == false
+    // Short not due at since_live 79.
+    assert vox.session.cadence_decide(true, true, 240, 0, 79, 0).action == 0u32
+    // Held <240 never live-due even with huge since_live.
+    assert vox.session.cadence_decide(true, true, 239, 0, 99999, 0).action == 0u32
+    // Long bucket via held>4300: period 180, delta 2880.
+    let l = vox.session.cadence_decide(true, true, 4301, 0, 180, 0)
+    assert l.action == 1u32
+    assert l.period_ms == 180
+    assert l.min_delta == 2880u64
+    assert l.is_long == true
+    assert vox.session.cadence_decide(true, true, 4301, 0, 179, 0).action == 0u32
+    // Long bucket via samples>70400.
+    let l2 = vox.session.cadence_decide(true, true, 1000, 0, 180, 70401)
+    assert l2.action == 1u32
+    assert l2.is_long == true
+    // Metal bucket via held>11000: period 550, delta 6400.
+    let m = vox.session.cadence_decide(true, true, 11001, 0, 550, 0)
+    assert m.action == 1u32
+    assert m.period_ms == 550
+    assert m.min_delta == 6400u64
+    assert m.is_metal == true
+    assert m.is_long == false
+    assert vox.session.cadence_decide(true, true, 11001, 0, 549, 0).action == 0u32
+    // Metal via samples>177600 dominates long (is_long forced false).
+    let m2 = vox.session.cadence_decide(true, true, 1000, 0, 550, 177601)
+    assert m2.action == 1u32
+    assert m2.is_metal == true
+    assert m2.is_long == false
+    // Boundary: samples==177600 && held==11000 is long, not metal.
+    let b = vox.session.cadence_decide(true, true, 11000, 0, 180, 177600)
+    assert b.action == 1u32
+    assert b.is_metal == false
+    assert b.period_ms == 180
+}
+
+test "cadence idle prewarm triggers and long bucket" {
+    // Live on, not metal, not live-due, since_last>=900 -> prewarm.
+    // held>=3800 -> long bucket; held<3800 -> short.
+    let p1 = vox.session.cadence_decide(true, true, 3799, 900, 0, 0)
+    assert p1.action == 2u32
+    assert p1.long_bucket == false
+    assert p1.force == false
+    assert p1.double_wake == false
+    let p2 = vox.session.cadence_decide(true, true, 3800, 900, 0, 0)
+    assert p2.action == 2u32
+    assert p2.long_bucket == true
+    // Metal suppresses the idle-prewarm branch: waits instead.
+    // held 20000 -> metal (period 550); since_live 0 -> until=max(16,550)=550
+    // capped by max(20, 920-900)=20 -> wait 20.
+    let p3 = vox.session.cadence_decide(true, true, 20000, 900, 0, 0)
+    assert p3.action == 0u32
+    assert p3.wait_ms == 20
+    assert p3.is_metal == true
+    // Live-due outranks idle prewarm (same since_last, since_live met).
+    let p4 = vox.session.cadence_decide(true, true, 1000, 900, 80, 0)
+    assert p4.action == 1u32
+    // Live off: since_last>=900 -> prewarm; force only when held<400.
+    let p5 = vox.session.cadence_decide(false, true, 399, 900, 0, 0)
+    assert p5.action == 2u32
+    assert p5.force == true
+    assert p5.long_bucket == false
+    let p6 = vox.session.cadence_decide(false, true, 400, 2000, 0, 0)
+    assert p6.action == 2u32
+    assert p6.force == false
+    assert p6.double_wake == false
+    assert p6.long_bucket == false
+    let p7 = vox.session.cadence_decide(false, true, 5000, 900, 0, 0)
+    assert p7.action == 2u32
+    assert p7.long_bucket == true
+    // No-fetch behaves like live-off for the idle branch.
+    let p8 = vox.session.cadence_decide(true, false, 100, 2000, 0, 0)
+    assert p8.action == 2u32
+    assert p8.double_wake == true
+}
+
+test "cadence wait arithmetic mirrors cv.wait_for" {
+    // held<240: until_live = 240-held.
+    let w1 = vox.session.cadence_decide(true, true, 100, 0, 0, 0)
+    assert w1.action == 0u32
+    assert w1.wait_ms == 140
+    // held>=240, short: until = max(16, 80-since_live).
+    let w2 = vox.session.cadence_decide(true, true, 1000, 0, 10, 0)
+    assert w2.wait_ms == 70
+    // Floor 16 when period-since_live is tiny (but not live-due).
+    let w3 = vox.session.cadence_decide(true, true, 1000, 0, 75, 0)
+    assert w3.wait_ms == 16
+    // Cap by prewarm horizon max(20, 920-since_last): since_last 900 -> 20.
+    let w4 = vox.session.cadence_decide(true, true, 1000, 900, 0, 0)
+    // held 1000 <3800 short prewarm triggers here instead (since>=900,
+    // not metal) -> action prewarm. Use metal to force wait cap check:
+    let w5 = vox.session.cadence_decide(true, true, 20000, 900, 0, 0)
+    assert w5.wait_ms == 20
+    let _ = w4
+    // Live-off wait floor 50.
+    let w6 = vox.session.cadence_decide(false, false, 5000, 899, 0, 0)
+    assert w6.action == 0u32
+    assert w6.wait_ms == 50
+    let w7 = vox.session.cadence_decide(false, false, 5000, 0, 0, 0)
+    assert w7.wait_ms == 920
+}
+
+test "live emit gate mirrors vox.mm 885-895" {
+    assert vox.session.live_emit(false, true, true, true)
+    assert !vox.session.live_emit(true, true, true, true)
+    assert !vox.session.live_emit(false, false, true, true)
+    assert !vox.session.live_emit(false, true, false, true)
+    assert !vox.session.live_emit(false, true, true, false)
+}

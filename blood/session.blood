@@ -61,6 +61,101 @@ pub fn next_sid(current: u64) -> u64 {
     current + 1
 }
 
+// ---- Live-cadence periodic decision (vox.mm:812-863) -------------------
+// Pure mirror of the VoxEngine::loop recording branch. Every constant is
+// cited inline; the worker (955) turns wait_ms into WaitFlag.wait_timeout.
+//
+// Branch order in vox.mm:
+//   1. held > max_active (60000 live / 12000 off) -> kill recording_active
+//      and `continue` (vox.mm:822-825). Upstream does NOT stop audio or
+//      hide HUD here — it only clears the flag; the next loop pass sees
+//      recording still true in the controller but engine inactive and
+//      falls to the bare cv.wait. Blood mirrors that: the worker clears
+//      its EngShared.recording_active copy and re-parks.
+//   2. held < 320 && since_last >= 900 -> immediate short prewarm,
+//      force=true, double_wake = since_last >= 2000 (vox.mm:827-832).
+//      This outranks live even when live is enabled.
+//   3. live_enabled && has_fetch (vox.mm:833-857):
+//        metal/long by last_live_samples/held (824-826 tables above),
+//        period 550/180/80, min_delta 6400/2880/1440.
+//        held >= 240 && since_live >= period -> do_live (837-842).
+//        else if !metal && since_last >= 900 -> idle prewarm,
+//          long = held >= 3800 (843-848).
+//        else wait min(until_live, max(20, 920 - since_last)) where
+//          until_live = held<240 ? 240-held : max(16, period-since_live)
+//          (849-856).
+//   4. else (live off or no fetch): since_last >= 900 -> idle prewarm,
+//        long = held>=3800, force = held<400,
+//        double = held<400 && since_last>=2000 (858-862);
+//        else wait max(50, 920 - since_last) (863-867).
+
+pub const ACT_WAIT: u32 = 0
+pub const ACT_LIVE: u32 = 1
+pub const ACT_PREWARM: u32 = 2
+pub const ACT_KILL: u32 = 3
+
+pub struct Cadence {
+    pub action: u32
+    pub wait_ms: i64
+    pub period_ms: i64
+    pub min_delta: u64
+    pub is_metal: bool
+    pub is_long: bool
+    pub long_bucket: bool
+    pub force: bool
+    pub double_wake: bool
+}
+
+fn cadence_wait(action: u32, wait_ms: i64, period_ms: i64, min_delta: u64, is_metal: bool, is_long: bool, long_bucket: bool, force: bool, double_wake: bool) -> Cadence {
+    Cadence { action: action, wait_ms: wait_ms, period_ms: period_ms, min_delta: min_delta, is_metal: is_metal, is_long: is_long, long_bucket: long_bucket, force: force, double_wake: double_wake }
+}
+
+pub fn max_active_ms(live_enabled: bool) -> i64 {
+    if live_enabled { 60000 } else { 12000 }
+}
+
+pub fn cadence_decide(live_enabled: bool, has_fetch: bool, held_ms: i64, since_last_ms: i64, since_live_ms: i64, last_live_samples: u64) -> Cadence {
+    if held_ms > max_active_ms(live_enabled) {
+        // vox.mm:822-825: recording_active=false; continue (no audio stop).
+        return cadence_wait(ACT_KILL, 0, 0, 0, false, false, false, false, false)
+    }
+    if held_ms < 320 && since_last_ms >= 900 {
+        // vox.mm:827-832: immediate ANE wake on fn_down.
+        return cadence_wait(ACT_PREWARM, 0, 0, 0, false, false, false, true, since_last_ms >= 2000)
+    }
+    if live_enabled && has_fetch {
+        let is_metal = live_is_metal(last_live_samples, held_ms)
+        let is_long = live_is_long(is_metal, last_live_samples, held_ms)
+        let period = live_period_ms(is_metal, is_long)
+        let min_delta = live_min_delta(is_metal, is_long)
+        if held_ms >= 240 && since_live_ms >= period {
+            return cadence_wait(ACT_LIVE, 0, period, min_delta, is_metal, is_long, false, false, false)
+        }
+        if !is_metal && since_last_ms >= 900 {
+            // Idle prewarm (vox.mm:843-848): long bucket once held >= 3800.
+            return cadence_wait(ACT_PREWARM, 0, period, min_delta, is_metal, is_long, held_ms >= 3800, false, false)
+        }
+        let until_live = if held_ms < 240 { 240 - held_ms } else if period - since_live_ms > 16 { period - since_live_ms } else { 16 }
+        let prewarm_wait = if 920 - since_last_ms > 20 { 920 - since_last_ms } else { 20 }
+        let wait_ms = if until_live < prewarm_wait { until_live } else { prewarm_wait }
+        return cadence_wait(ACT_WAIT, wait_ms, period, min_delta, is_metal, is_long, false, false, false)
+    }
+    if since_last_ms >= 900 {
+        // Live off / no fetch (vox.mm:858-862).
+        let early = held_ms < 400
+        return cadence_wait(ACT_PREWARM, 0, 0, 0, false, false, held_ms >= 3800, early, early && since_last_ms >= 2000)
+    }
+    let wait_ms = if 920 - since_last_ms > 50 { 920 - since_last_ms } else { 50 }
+    cadence_wait(ACT_WAIT, wait_ms, 0, 0, false, false, false, false, false)
+}
+
+// Live snapshot emit gate (vox.mm:885-895): after a live run, the cleaned
+// text replaces last_live_text and emits (HUD push) only when non-empty,
+// changed, and still recording with an empty job queue.
+pub fn live_emit(clean_empty: bool, clean_changed: bool, recording_active: bool, queue_empty: bool) -> bool {
+    !clean_empty && clean_changed && recording_active && queue_empty
+}
+
 // Recent-list maintenance (vox.mm:2202-2204): newest first, cap 8.
 // Returns the updated list; input is consumed by value semantics here.
 pub fn push_recent(recent: Vec<str>, text: str) -> Vec<str> {

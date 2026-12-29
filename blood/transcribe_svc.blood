@@ -178,7 +178,7 @@ shareable extern service Transcribe {
     fn session_free(s: SessionHandle) -> () = "transcribe_session_free"
     fn model_free(m: ModelHandle) -> () = "transcribe_model_free"
     fn run_params_init(mut p: RunParams) -> () = "transcribe_run_params_init"
-    fn run(session: SessionHandle, pcm: [f32], n: i32, p: RunParams) -> Status = "transcribe_run"
+    fn run(session: SessionHandle, @ptr pcm: [f32], n: i32, p: RunParams) -> Status = "transcribe_run"
     fn timings_init(mut t: Timings) -> () = "transcribe_timings_init"
     fn get_timings(session: SessionHandle, mut out: Timings) -> Status = "transcribe_get_timings"
     fn full_text(session: SessionHandle) -> std.ffi.CStr = "transcribe_full_text"

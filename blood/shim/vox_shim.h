@@ -27,6 +27,21 @@ extern "C" {
 // `@export` symbols in Blood land as plain C symbols (probe-verified).
 // ---------------------------------------------------------------------------
 
+// Menu exports (vox.mm:2659-2788): status-item menu actions call back into
+// Blood, which owns config/recent state. ids: 0 min-punct, 1 lowercase,
+// 2 clean-fillers, 3 live-transcript, 4 sounds (rebuildMenu order).
+// vox_on_menu_copy(idx): idx is the recent-list index (tag), upstream
+// copyHistoryItem (vox.mm:2650-2657) — clipboard-only, no paste.
+// vox_on_menu_quit: upstream quitApp (vox.mm:2708-2712) -> [NSApp terminate:].
+// Returns are ignored by the shim except as diagnostics.
+int32_t vox_on_menu_toggle(uint64_t state, int32_t toggle_id);
+int32_t vox_on_menu_copy(uint64_t state, int32_t idx);
+int32_t vox_on_menu_quit(uint64_t state);
+// Reload/open-config exist upstream (vox.mm:2697-2707) but are NOT in this
+// ABI: reload needs Env/Fs which an @export cannot carry (probe3b); the
+// Blood menu_state list still emits both items (enabled) and the shim
+// posts them as disabled no-ops. See README deviation note.
+
 // Tap trampoline calls this for every CGEvent-tap event. Return value:
 //   0 = pass event through unchanged
 //   1 = swallow (NULL) the event
@@ -121,7 +136,57 @@ enum {
 
 // Runs the accessory NSApplication with VoxController as delegate.
 // Returns 0 on clean termination. Blocks until the app quits.
-int32_t vox_app_run(uint64_t state);
+// `show_menu_bar` mirrors upstream launch gate (vox.mm:2117-2119): the
+// status item is created ONLY when true, at app-run time. Flipping the
+// config later does not create/remove it (upstream requires relaunch).
+int32_t vox_app_run(uint64_t state, bool show_menu_bar);
+
+// Vocabulary bias arena (vox.mm:735-751 lifetime contract): upstream keeps
+// `std::vector<const char*>` + the config strings alive for the whole
+// transcribe_run call. Blood 0.0.26 marshals [CStr] slices as an offset
+// view (probed: w[0]=NULL, shifted by one slot — unusable), so Blood
+// passes ONE NUL-joined blob instead and the shim splits it here.
+//   vox_vocab_begin(blob, len): splits blob[0..len] on NUL bytes (a
+//     trailing NUL terminates the last word; empty segments skipped)
+//     into stable shim storage, REPLACING any previous contents, and
+//     returns `const char**` to the slot (NULL when no words). The
+//     returned pointer and every string stay valid until the next
+//     vox_vocab_begin / vox_vocab_free call. `len` is the byte length
+//     INCLUDING the NUL separators (not NUL-terminated C string).
+//   vox_vocab_free(): releases the slot; subsequent calls see NULL/0.
+// Threading: single-owner only. transcribe_run has at most one call in
+// flight per model (include/transcribe.h), and the Blood engine worker is
+// the sole owner task, so the slot is worker-confined by design. Do NOT
+// call concurrently from multiple threads. No lock is taken (deliberate).
+const char ** vox_vocab_begin(const char * blob, int32_t len);
+void vox_vocab_free(void);
+
+// Menu-bar status item (vox.mm:2293-2307 icons, 2716-2788 rebuildMenu):
+// Blood owns the decision list (menu_state); the shim only renders it.
+// Packed item mirrors vox.menu.MenuItem (24 B). kind: 0=header(disabled),
+// 1=history-copy, 2=toggle(checkable), 3=open-config, 4=reload, 5=quit,
+// 6=separator. `id` carries toggle_id (kind 2) or recent idx (kind 1);
+// `on` is the check state for toggles. Title is a borrowed CStr valid for
+// the call (shim copies it).
+typedef struct VoxMenuItem {
+    const char * title;
+    int32_t      kind;
+    int32_t      id;
+    int32_t      on;
+    int32_t      _pad;
+} VoxMenuItem;
+
+// Creates the status item (no-op when show_menu_bar is false or already
+// created) and rebuilds its NSMenu from `items[0..n)`. Safe no-op when
+// there is no status item (show_menu_bar=false): returns 0. Returns the
+// item count rendered, or -1 when no status item exists. Must be called
+// on the main queue (hops when needed).
+int32_t vox_menu_set_items(const VoxMenuItem * items, int32_t n);
+
+// Probe: builds a throwaway menu offscreen from the same item list and
+// returns the rendered count (-1 on failure). Does not touch the live
+// status item. Used by --menu-probe without clicking/AX trust.
+int32_t vox_menu_probe_render(const VoxMenuItem * items, int32_t n);
 
 // Installs the CGEventTap (session/head/default, FlagsChanged|KeyDown) on the
 // main run loop. Returns true iff the tap port was created and enabled.
