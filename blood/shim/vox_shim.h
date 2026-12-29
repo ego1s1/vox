@@ -46,6 +46,21 @@ int32_t vox_on_menu_quit(uint64_t state);
 int32_t vox_on_menu_open(uint64_t state);
 int32_t vox_on_menu_reload(uint64_t state);
 
+// Diagnostics exports (2026-12-29 permission crashfix): the shim poll
+// timer + menu fix items call these so the menu shows live AX/mic/tap/
+// engine state and one-click fixes. vox_on_status_changed pushes a
+// rebuilt menu + icon from current_diag (controller.blood). The other
+// four mirror the open/copy patterns: permissions opens the System
+// Settings privacy pane (which 0=Accessibility, 1=Microphone),
+// copy_diag puts diagnostics_text on the clipboard, reveal_log selects
+// vox.log in Finder, retry_tap re-runs vox_tap_install then refreshes.
+// Returns: 0 ok, 3 Busy (shim rings the action), 4 Invalid, 6 shim fail.
+int32_t vox_on_status_changed(uint64_t state);
+int32_t vox_on_menu_permissions(uint64_t state, int32_t which);
+int32_t vox_on_menu_copy_diag(uint64_t state);
+int32_t vox_on_menu_reveal_log(uint64_t state);
+int32_t vox_on_menu_retry_tap(uint64_t state);
+
 // Tap trampoline calls this for every CGEvent-tap event. Return value:
 //   0 = pass event through unchanged
 //   1 = swallow (NULL) the event
@@ -169,9 +184,11 @@ void vox_vocab_free(void);
 // Blood owns the decision list (menu_state); the shim only renders it.
 // Packed item mirrors vox.menu.MenuItem (24 B). kind: 0=header(disabled),
 // 1=history-copy, 2=toggle(checkable), 3=open-config, 4=reload, 5=quit,
-// 6=separator. `id` carries toggle_id (kind 2) or recent idx (kind 1);
-// `on` is the check state for toggles. Title is a borrowed CStr valid for
-// the call (shim copies it).
+// 6=separator, 7=permissions (id 0=Accessibility, 1=Microphone),
+// 8=copy-diagnostics, 9=reveal-log, 10=retry-tap. `id` carries toggle_id
+// (kind 2), recent idx (kind 1) or permission which (kind 7); `on` is
+// the check state for toggles. Title is a borrowed CStr valid for the
+// call (shim copies it).
 typedef struct VoxMenuItem {
     const char * title;
     int32_t      kind;
@@ -216,6 +233,25 @@ int32_t vox_menu_action_for_test(int32_t kind, int32_t id, int32_t on, uint64_t 
 void    vox_menu_probe_enabled(int32_t * open_enabled, int32_t * reload_enabled);
 int32_t vox_menu_probe_enabled_packed(void);
 int32_t vox_last_open_result(void);  // 2 = path valid (no app), 1 opened, 0 failed  // bit0 open, bit1 reload
+
+// Live permission/tap/bundle probes (2026-12-29 crashfix): all callable
+// from any thread (main/worker/tap) without a running NSApplication —
+// vox_ax_trusted is the no-prompt AXIsProcessTrusted() only (the
+// WithOptions prompt variant must never run in getters/poll).
+// vox_mic_status maps AVAuthorizationStatus: 0 notDetermined,
+// 1 restricted, 2 denied, 3 authorized, -1 other/unknown.
+// vox_bundle_path is cached for process life (NULL-safe). The open/
+// reveal pair mirror vox_open_config: main-queue hop, 1 opened /
+// 0 failed / 2 = valid but no app (probe-safe); last-result getters
+// mirror vox_last_open_result for probes.
+bool        vox_ax_trusted(void);
+int32_t     vox_mic_status(void);
+bool        vox_tap_installed(void);
+const char * vox_bundle_path(void);
+int32_t     vox_open_permissions_screen(int32_t which);  // 0=Accessibility, 1=Microphone
+int32_t     vox_last_perm_result(void);
+int32_t     vox_reveal_in_finder(const char * path);
+int32_t     vox_last_reveal_result(void);
 // Bounded ring of pending menu actions when the box is Busy/Invalid:
 // shim enqueues (kind,id) instead of dropping silently; drops counted.
 // vox_menu_drops packs dropped|enqueued<<16|drained<<24 — drained counts

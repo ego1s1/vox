@@ -53,6 +53,7 @@ pub struct CtrlState {
     pub recent: Vec<str>
     pub live_text: str
     pub ready: bool
+    pub engine_failed: bool
     pub last_infer_ms: i64
     pub last_total_ms: i64
     pub eng: std.sync.Shared<std.sync.Mutex<EngShared>>
@@ -73,6 +74,7 @@ pub fn clone_state(st: CtrlState) -> CtrlState {
         recent: st.recent.clone(),
         live_text: st.live_text.clone(),
         ready: st.ready,
+        engine_failed: st.engine_failed,
         last_infer_ms: st.last_infer_ms,
         last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(st.eng),
@@ -129,6 +131,7 @@ pub fn fresh_state(cfg: vox.config.Config) -> CtrlState {
         recent: [],
         live_text: "",
         ready: false,
+        engine_failed: false,
         last_infer_ms: 0,
         last_total_ms: 0,
         eng: eng,
@@ -188,6 +191,7 @@ pub fn begin_pure(move st: CtrlState, locked: bool, now_ns: i64) -> CtrlState {
     let out_mode = out_hud.mode
     let out_recent = st.recent.clone()
     let out_ready = st.ready
+    let out_failed = st.engine_failed
     let eng_field = st.eng
     let wake_field = st.wake
     let out = CtrlState {
@@ -203,6 +207,7 @@ pub fn begin_pure(move st: CtrlState, locked: bool, now_ns: i64) -> CtrlState {
         recent: out_recent,
         live_text: "",
         ready: out_ready,
+        engine_failed: out_failed,
         last_infer_ms: st.last_infer_ms,
         last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(eng_field),
@@ -235,6 +240,7 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
     let base_recent = st.recent.clone()
     let base_live = st.live_text.clone()
     let base_ready = st.ready
+    let base_failed = st.engine_failed
     let base_cfg = st.cfg.clone()
     let eng_field = st.eng
     let wake_field = st.wake
@@ -251,6 +257,7 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
         recent: base_recent,
         live_text: base_live,
         ready: base_ready,
+        engine_failed: base_failed,
         last_infer_ms: st.last_infer_ms,
         last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(eng_field),
@@ -268,6 +275,7 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
         let closed_sid = base.session_id
         let closed_started = base.rec_started_ns
         let closed_ready = base.ready
+        let closed_failed = base.engine_failed
         let c_eng = base.eng
         let c_wake = base.wake
         let closed = CtrlState {
@@ -283,6 +291,7 @@ pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
             recent: closed_recent,
             live_text: closed_live,
             ready: closed_ready,
+            engine_failed: closed_failed,
             last_infer_ms: base.last_infer_ms,
             last_total_ms: base.last_total_ms,
             eng: std.sync.Shared.share(c_eng),
@@ -577,6 +586,7 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
     let d_started = st.rec_started_ns
     let d_live = st.live_text.clone()
     let d_ready = st.ready
+    let d_failed = st.engine_failed
     let d_eng = st.eng
     let d_wake = st.wake
     let done = CtrlState {
@@ -592,6 +602,7 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
         recent: next_recent,
         live_text: d_live,
         ready: d_ready,
+        engine_failed: d_failed,
         last_infer_ms: st.last_infer_ms,
         last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(d_eng),
@@ -614,6 +625,7 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
             recent: done.recent.clone(),
             live_text: done.live_text.clone(),
             ready: done.ready,
+            engine_failed: done.engine_failed,
             last_infer_ms: done.last_infer_ms,
             last_total_ms: done.last_total_ms,
             eng: std.sync.Shared.share(done.eng),
@@ -641,6 +653,7 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
         recent: done.recent.clone(),
         live_text: done.live_text.clone(),
         ready: done.ready,
+        engine_failed: done.engine_failed,
         last_infer_ms: done.last_infer_ms,
         last_total_ms: done.last_total_ms,
         eng: std.sync.Shared.share(done.eng),
@@ -652,10 +665,16 @@ pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_a
     std.sync.Shared.release_mutex(move done_eng2)
     let _hist_ok = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
         if !log_path.is_empty() { vox.log.log_line_file_precomputed("deliver history_appended ok=$_hist_ok sid=$sid target=$target", log_dir.clone(), log_path.clone()) }
+    // Recent changed: push a refreshed diagnostic menu (best-effort;
+    // Malformed from pack is swallowed here — the next status poll or
+    // menu action rebuilds anyway).
+    let ditems = vox.menu.menu_state_ex(closed.cfg.clone(), closed.recent.clone(), closed.last_infer_ms, closed.last_total_ms, current_diag(closed))
+    let _prc = try { vox.push_menu(ditems)? } catch { std.Malformed { .. } => -1 }
+    let _ = _prc
     closed
 }
 
-pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.VoxSys, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.sys.Env, std.sys.Fs } {
+pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.VoxSys, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let taken = std.hot.try_box_take<CtrlState>(handle)
     let .Some(st0) = taken else { return 4 }
     let st = st0
@@ -673,6 +692,7 @@ pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, 
         recent: recent,
         live_text: st.live_text.clone(),
         ready: st.ready,
+        engine_failed: st.engine_failed,
         last_infer_ms: st.last_infer_ms,
         last_total_ms: st.last_total_ms,
         eng: std.sync.Shared.share(st.eng),
@@ -684,7 +704,8 @@ pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, 
     // the first tap-begin hook (see begin hook note in README).
     let mic = with_recent.cfg.mic_uid.clone()
     let _ = mic
-    let _ = vox.VoxSys.vox_tap_install(handle)
+    let tap_ok = vox.VoxSys.vox_tap_install(handle)
+    vox.log.log_line_file("wire_after_box tap_install ok=$tap_ok")
     let st_eng = st.eng
     let st_wake = st.wake
     std.sync.Shared.release(move st_wake)
@@ -705,6 +726,48 @@ pub fn teardown(handle: u64) -> i32 {
     let back = std.hot.try_box_put(handle, move st)
     let _put_code = consume_back(move back)
     0
+}
+
+// Mark engine load outcome on the boxed state (2026-12-29 crashfix):
+// main calls this after vox.engine.load resolves so CtrlState.ready /
+// engine_failed drive the menu header + icon honestly — previously
+// ready was initialized false and NEVER set true anywhere, so the
+// header said "Loading…" forever. Mirrors teardown's claim/put shape.
+pub fn mark_engine_loaded(state: u64, ready: bool, failed: bool) -> i32 needs { std.mem.Arena } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let next = CtrlState {
+                cfg: v.cfg.clone(),
+                tap: v.tap,
+                hud: v.hud,
+                hud_mode: v.hud_mode,
+                hud_locked: v.hud_locked,
+                session_id: v.session_id,
+                recording: v.recording,
+                locked: v.locked,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: ready,
+                engine_failed: failed,
+                last_infer_ms: v.last_infer_ms,
+                last_total_ms: v.last_total_ms,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            let back = std.hot.try_box_put(state, move next)
+            let _put_code = consume_back(move back)
+            0
+        },
+    }
 }
 
 // ---- shim @export hooks ------------------------------------------------
@@ -849,6 +912,7 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                     recent: next.recent.clone(),
                     live_text: next.live_text.clone(),
                     ready: next.ready,
+                    engine_failed: next.engine_failed,
                     last_infer_ms: next.last_infer_ms,
                     last_total_ms: next.last_total_ms,
                     eng: std.sync.Shared.share(next.eng),
@@ -887,6 +951,7 @@ pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { 
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                engine_failed: v.engine_failed,
                 last_infer_ms: v.last_infer_ms,
                 last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
@@ -1000,8 +1065,220 @@ pub fn hook_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 needs {
 // hook_menu_toggle (non-export, Env/Fs) kept as-is for main/tests.
 // History copy is clipboard-only (no paste), upstream copyHistoryItem.
 
-pub fn menu_items_for(st: CtrlState) -> Vec<vox.menu.MenuItem> {
-    vox.menu.menu_state(st.cfg.clone(), st.recent.clone(), st.ready, false, st.last_infer_ms, st.last_total_ms)
+// ---- Diagnostics (2026-12-29 crashfix) -------------------------------
+// Single source of truth: current_diag is the ONLY place shim probes
+// are read into a vox.menu.Diag; all status TEXT lives in menu.blood
+// pure helpers. The shim never formats user-facing status strings
+// (boundary discipline: shim = plumbing, Blood = decisions).
+
+fn current_diag(st: CtrlState) -> vox.menu.Diag needs { vox.VoxSys } {
+    vox.menu.Diag {
+        ax_trusted: vox.VoxSys.vox_ax_trusted(),
+        mic_status: vox.VoxSys.vox_mic_status(),
+        tap_installed: vox.VoxSys.vox_tap_installed(),
+        engine_ready: st.ready,
+        engine_failed: st.engine_failed,
+        show_details: true,
+    }
+}
+
+// One-line diagnostic summary for vox.log (status_changed/diag parity).
+fn diag_summary_line(diag: vox.menu.Diag) -> str {
+    "ax=${diag.ax_trusted} mic=${diag.mic_status} tap=${diag.tap_installed} engine_ready=${diag.engine_ready} engine_failed=${diag.engine_failed}"
+}
+
+// Claim → build diagnostic items → put back → push menu. Shared by
+// vox_on_status_changed and vox_on_menu_retry_tap (after tap install).
+// Returns the push rc, 3 Busy, 4 Invalid.
+fn refresh_menu(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let diag = current_diag(v)
+            let items = vox.menu.menu_state_ex(v.cfg.clone(), v.recent.clone(), v.last_infer_ms, v.last_total_ms, diag)
+            let rec = v.recording
+            let rdy = v.ready
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let prc = vox.push_menu(items)?
+            if rec {
+                vox.VoxSys.vox_set_icon(true, true)
+            } else {
+                vox.VoxSys.vox_set_icon(false, rdy)
+            }
+            prc
+        },
+    }
+}
+
+@export("vox_on_status_changed")
+pub fn on_status_changed(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_status_changed(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+pub fn hook_status_changed(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let diag = current_diag(v)
+            let summary = diag_summary_line(diag)
+            let rec = v.recording
+            let items = vox.menu.menu_state_ex(v.cfg.clone(), v.recent.clone(), v.last_infer_ms, v.last_total_ms, diag)
+            let rdy = v.ready
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let prc = vox.push_menu(items)?
+            if rec {
+                vox.VoxSys.vox_set_icon(true, true)
+            } else {
+                vox.VoxSys.vox_set_icon(false, rdy)
+            }
+            vox.log.log_line_file("status_changed $summary recording=$rec")
+            prc
+        },
+    }
+}
+
+@export("vox_on_menu_permissions")
+pub fn on_menu_permissions(state: u64, which: i32) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_permissions(state, which)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+// Open the System Settings privacy pane (shim vox_open_permissions_screen:
+// 1 opened / 0 failed / 2 valid-but-no-app). Export rc: 0 when the shim
+// returned 1 or 2, 6 on shim failure, 3 Busy (shim rings the action).
+pub fn hook_menu_permissions(state: u64, which: i32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    vox.log.log_line_file("menu permissions entry which=$which")
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let src = vox.VoxSys.vox_open_permissions_screen(which)
+            vox.log.log_line_file("menu permissions which=$which shim_rc=$src")
+            if src == 1 || src == 2 { 0 } else { 6 }
+        },
+    }
+}
+
+@export("vox_on_menu_copy_diag")
+pub fn on_menu_copy_diag(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_copy_diag(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+pub fn hook_menu_copy_diag(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let diag = current_diag(v)
+            let bundle_c = vox.VoxSys.vox_bundle_path()
+            let bundle = bundle_c.to_str() catch { std.Malformed { .. } => { vox.log.log_line_file("menu copy_diag bundle_path decode failed (using empty)") ; "" } }
+            let text = vox.menu.diagnostics_text(diag, bundle, vox.log.log_file_path(), vox.config.config_file_path(), v.cfg.model_path.clone())
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let ctext = std.ffi.CStr.from_str(text.clone())?
+            let _ = vox.VoxSys.vox_deliver_text(ctext, 2)
+            vox.log.log_line_file("menu copy_diag bytes=${text.len()}")
+            0
+        },
+    }
+}
+
+@export("vox_on_menu_reveal_log")
+pub fn on_menu_reveal_log(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_reveal_log(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+// Reveal vox.log in Finder (shim vox_reveal_in_finder, same 1/0/2
+// contract as permissions). Export rc: 0 on shim 1/2, else 6.
+pub fn hook_menu_reveal_log(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let path = vox.log.log_file_path()
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let cpath = std.ffi.CStr.from_str(path)?
+            let src = vox.VoxSys.vox_reveal_in_finder(cpath)
+            vox.log.log_line_file("menu reveal_log shim_rc=$src path=$path")
+            if src == 1 || src == 2 { 0 } else { 6 }
+        },
+    }
+}
+
+@export("vox_on_menu_retry_tap")
+pub fn on_menu_retry_tap(state: u64) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Host } {
+        try { hook_menu_retry_tap(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+}
+
+// Retry Fn tap (manual-only): put the box back FIRST (tap install is
+// slow-ish; never hold the box across it), install, log, then refresh
+// the diagnostic menu so the tap line flips immediately.
+pub fn hook_menu_retry_tap(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            let ok = vox.VoxSys.vox_tap_install(state)
+            vox.log.log_line_file("menu retry_tap ok=$ok")
+            let _ = refresh_menu(state)?
+            0
+        },
+    }
+}
+
+pub fn menu_items_for(st: CtrlState) -> Vec<vox.menu.MenuItem> needs { vox.VoxSys } {
+    let diag = current_diag(st)
+    vox.menu.menu_state_ex(st.cfg.clone(), st.recent.clone(), st.last_infer_ms, st.last_total_ms, diag)
 }
 
 // Shared rebuild-with-fresh-cfg tail for the menu exports (PR7):
@@ -1028,6 +1305,7 @@ fn with_cfg(move from: CtrlState, cfg: vox.config.Config, recent: Vec<str>) -> C
         recent: recent.clone(),
         live_text: from.live_text.clone(),
         ready: from.ready,
+        engine_failed: from.engine_failed,
         last_infer_ms: from.last_infer_ms,
         last_total_ms: from.last_total_ms,
         eng: std.sync.Shared.share(from.eng),
@@ -1072,7 +1350,7 @@ pub fn hook_menu_toggle_live(state: u64, toggle_id: i32) -> i32 needs { std.mem.
             vox.config.save_config_toggles(flipped.clone())
             let _ = _upd
             let rec_clone = v.recent.clone()
-            let items = vox.menu.menu_state(flipped.clone(), rec_clone.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let items = vox.menu.menu_state_ex(flipped.clone(), rec_clone.clone(), v.last_infer_ms, v.last_total_ms, current_diag(v))
             let next = with_cfg(v, flipped.clone(), rec_clone)
             menu_put_push(state, move next, items)?
         },
@@ -1093,7 +1371,7 @@ pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena
             let v = value
             let flipped = vox.menu.apply_toggle(v.cfg.clone(), toggle_id)
             vox.config.save_config_toggles(flipped.clone())
-            let items = vox.menu.menu_state(flipped.clone(), v.recent.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let items = vox.menu.menu_state_ex(flipped.clone(), v.recent.clone(), v.last_infer_ms, v.last_total_ms, current_diag(v))
             let next = CtrlState {
                 cfg: flipped.clone(),
                 tap: v.tap,
@@ -1107,6 +1385,7 @@ pub fn hook_menu_toggle(state: u64, toggle_id: i32) -> i32 needs { std.mem.Arena
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                engine_failed: v.engine_failed,
                 last_infer_ms: v.last_infer_ms,
                 last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
@@ -1184,7 +1463,7 @@ pub fn hook_menu_reload_live(state: u64) -> i32 needs { std.mem.Arena, vox.VoxSy
             let v = value
             let fresh = vox.config.load_config()
             let rec_clone = v.recent.clone()
-            let items = vox.menu.menu_state(fresh.clone(), rec_clone.clone(), v.ready, false, v.last_infer_ms, v.last_total_ms)
+            let items = vox.menu.menu_state_ex(fresh.clone(), rec_clone.clone(), v.last_infer_ms, v.last_total_ms, current_diag(v))
             let next = with_cfg(v, fresh.clone(), rec_clone)
             let _ = fresh
             menu_put_push(state, move next, items)?
@@ -1321,6 +1600,7 @@ pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 need
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                engine_failed: v.engine_failed,
                 last_infer_ms: v.last_infer_ms,
                 last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),
@@ -1364,6 +1644,7 @@ pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs
                 recent: v.recent.clone(),
                 live_text: v.live_text.clone(),
                 ready: v.ready,
+                engine_failed: v.engine_failed,
                 last_infer_ms: v.last_infer_ms,
                 last_total_ms: v.last_total_ms,
                 eng: std.sync.Shared.share(v.eng),

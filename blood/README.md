@@ -352,3 +352,65 @@ treat the crash as still-open pending a vox.log-tailed retest.
 6. Box Busy/Invalid claims on tap thread — `claim Busy/Invalid` lines.
 7. Log write itself failing — swallowed by design; `make_dir_all` fix (single-level `create_dir_mode` failed on fresh HOME).
 8. Oversize/garbage strings — `trunc_msg` 4000-byte cap.
+
+## Permissions & menu diagnostics (2026-12-29 menu-bar crashfix)
+
+Symptom: Fn did nothing, menu-bar icon was a static ellipsis, clicking
+it did nothing useful — "same permission issue". Root causes fixed (all
+in the Blood+shim layer; upstream vox.mm had none of these):
+
+1. **No menu was ever pushed at launch.** `_statusItem.menu` stayed nil
+   until some toggle/open/reload rebuilt it; the 1s permission poll
+   only installed the tap. Fix: `applicationDidFinishLaunching` calls
+   `notifyStatusChanged` → Blood `vox_on_status_changed` right after
+   `setupStatusItem` (the launch `menu set_items rendered=21` log line
+   proves the push). The poll timer now compares packed ax/mic/tap and
+   notifies Blood on change only (cheap, no per-tick rebuild/log), and
+   never invalidates on trust.
+2. **`tap_ready` was hardcoded `false`** in every live menu build, so a
+   rebuilt menu forever said "Waiting for Accessibility…". Fix:
+   `controller.current_diag` reads live shim probes
+   (`vox_ax_trusted`/`vox_mic_status`/`vox_tap_installed`); all live
+   paths build via `menu.menu_state_ex(..., current_diag(...))`.
+3. **`CtrlState.ready` was never set true** (icon ready stayed false →
+   ellipsis.circle forever; header said "Loading…" forever). Fix:
+   `controller.mark_engine_loaded` after engine load + honest
+   `engine load ok|FAILED` logging; `CtrlState.engine_failed` field
+   threads the outcome; pre-app-run `vox_set_icon` is no longer
+   clobbered by `setupStatusItem` (reads the probe state).
+4. **Poll never notified Blood** (see 1). The prompt-variant
+   `AXIsProcessTrustedWithOptions(prompt:YES)` runs **only** at launch
+   (upstream parity); poll/menu paths use the no-prompt getter only.
+
+Menu now shows live diagnostics (senpai-requested deviation beyond
+upstream menu parity — deliberate): header reflects engine/AX/tap
+state; four disabled status lines (Accessibility / Microphone /
+Engine / Fn tap, text owned solely by `menu.blood` pure helpers);
+fix items — "Open Accessibility settings…" / "Open Microphone
+settings…" (System Settings privacy panes), "Retry Fn tap" (only when
+AX granted but tap missing; manual-only, never timer-spammed),
+"Copy diagnostics" (plain-text report to clipboard), "Reveal vox.log
+in Finder" — then Open config / Reload / Quit as before. All
+NSStatusItem/NSMenu mutation stays on the main queue (invariant
+commented at each hop). `VOX_VERBOSE=1` gates the high-frequency tap
+checkpoint lines in vox.log; the status_changed summary line is
+always logged.
+
+Signing: `blood-app` still signs **ad-hoc** (`--sign -`). The upstream
+APP target's "Vox Local Signing" identity lives in
+`~/Library/Keychains/vox-codesign.keychain-db`, which **does not exist
+on this host** (checked 2026-12-29; no Makefile change made). Ad-hoc
+re-signing invalidates TCC grants every rebuild, so after each
+`make blood-app` re-enable VoxBlood under Accessibility + Microphone
+in System Settings. Deliver/install the .app at a STABLE path
+(`~/git/vox-blood/VoxBlood.app`, never /tmp).
+
+Manual retest (senpai): click the waveform icon in the menu bar →
+check the Accessibility/Microphone/Engine/Fn-tap lines → if
+Accessibility shows "not granted", click "Open Accessibility
+settings…", enable **VoxBlood** (`~/git/vox-blood/VoxBlood.app`),
+keep VoxBlood running — the menu should flip to "listening ✓" and
+the header to Ready within ~1s (poll), icon becomes the waveform.
+Hold Fn to dictate. If the menu still misbehaves, "Copy diagnostics"
+and paste it, or open "Reveal vox.log in Finder" and check the tail
+(`status_changed` / `menu set_items rendered=` lines name the state).

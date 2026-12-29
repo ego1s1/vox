@@ -6,7 +6,11 @@ namespace vox.menu
 //   0 minimal_punctuation, 1 lowercase, 2 clean_fillers,
 //   3 live_transcript, 4 sounds  (rebuildMenu add_toggle order).
 // Kinds: 0 header(disabled), 1 history-copy, 2 toggle, 3 open-config,
-// 4 reload, 5 quit, 6 separator.
+// 4 reload, 5 quit, 6 separator, 7 permissions (id 0=Accessibility,
+// 1=Microphone), 8 copy-diagnostics, 9 reveal-log, 10 retry-tap.
+// Kinds 7-10 are the 2026-12-29 permission-crashfix diagnostics surface
+// (deliberate senpai-requested deviation beyond upstream menu parity):
+// the menu shows live probe status and one-click fix actions.
 
 pub const KIND_HEADER: i32 = 0
 pub const KIND_COPY: i32 = 1
@@ -15,6 +19,10 @@ pub const KIND_OPEN: i32 = 3
 pub const KIND_RELOAD: i32 = 4
 pub const KIND_QUIT: i32 = 5
 pub const KIND_SEP: i32 = 6
+pub const KIND_PERMISSIONS: i32 = 7
+pub const KIND_COPY_DIAG: i32 = 8
+pub const KIND_REVEAL_LOG: i32 = 9
+pub const KIND_RETRY_TAP: i32 = 10
 
 pub const TOGGLE_MIN_PUNCT: i32 = 0
 pub const TOGGLE_LOWER: i32 = 1
@@ -28,6 +36,101 @@ pub struct MenuItem {
     pub id: i32
     pub on: bool
     pub enabled: bool
+}
+
+// Live diagnostic snapshot (2026-12-29 crashfix): permission/tap probes
+// from the shim (vox_ax_trusted/vox_mic_status/vox_tap_installed) plus
+// the engine load state from CtrlState. Build one with current_diag
+// (controller.blood); menu_state_ex renders it. show_details=false
+// reproduces the exact pre-crashfix menu_state shape (wrapper below).
+pub struct Diag {
+    pub ax_trusted: bool
+    pub mic_status: i32
+    pub tap_installed: bool
+    pub engine_ready: bool
+    pub engine_failed: bool
+    pub show_details: bool
+}
+
+pub fn ax_status_text(ax: bool) -> str {
+    if ax { "Accessibility: granted ✓" } else { "Accessibility: not granted — Fn won't work" }
+}
+
+pub fn mic_status_text(mic: i32) -> str {
+    if mic == 3 {
+        "Microphone: granted ✓"
+    } else if mic == 0 {
+        "Microphone: not asked yet"
+    } else if mic == 2 {
+        "Microphone: denied — enable in Settings"
+    } else if mic == 1 {
+        "Microphone: restricted by policy"
+    } else {
+        "Microphone: unknown status"
+    }
+}
+
+pub fn engine_status_text(ready: bool, failed: bool) -> str {
+    if failed {
+        "Engine: failed to load — see vox.log"
+    } else if ready {
+        "Engine: ready ✓"
+    } else {
+        "Engine: loading model…"
+    }
+}
+
+pub fn tap_status_text(ax: bool, tap: bool) -> str {
+    if tap {
+        "Fn tap: listening ✓"
+    } else if !ax {
+        "Fn tap: waiting for Accessibility"
+    } else {
+        "Fn tap: not installed"
+    }
+}
+
+// Plain-text diagnostics for clipboard copy (menu "Copy diagnostics").
+// Deterministic: header, bundle path, the four status lines, then fix
+// steps only for whichever checks are failing, then Log/Config paths.
+// Tests assert substrings, so keep the wording stable.
+pub fn diagnostics_text(diag: Diag, bundle_path: str, log_path: str, config_path: str, model_path: str) -> str {
+    let out: str = "VoxBlood diagnostics\n"
+    out.push("Bundle: ")
+    out.push(bundle_path.clone())
+    out.push("\n")
+    out.push(ax_status_text(diag.ax_trusted))
+    out.push("\n")
+    out.push(mic_status_text(diag.mic_status))
+    out.push("\n")
+    out.push(engine_status_text(diag.engine_ready, diag.engine_failed))
+    out.push("\n")
+    out.push(tap_status_text(diag.ax_trusted, diag.tap_installed))
+    out.push("\n")
+    if !diag.ax_trusted {
+        out.push("Fix Accessibility: open Accessibility settings from the Vox menu, enable VoxBlood (")
+        out.push(bundle_path.clone())
+        out.push("), keep VoxBlood running — the Fn tap installs automatically within ~1s. After rebuilding VoxBlood.app, re-enable it here.\n")
+    }
+    if diag.mic_status != 3 {
+        out.push("Fix Microphone: open Microphone settings from the Vox menu, enable VoxBlood (")
+        out.push(bundle_path.clone())
+        out.push("), then restart VoxBlood (Quit Vox, then reopen) so audio capture picks up the grant.\n")
+    }
+    if diag.engine_failed {
+        out.push("Fix engine: check vox.log + config model path (")
+        out.push(model_path.clone())
+        out.push("), then Reload config.\n")
+    }
+    if diag.ax_trusted && !diag.tap_installed {
+        out.push("Fix tap: choose Retry Fn tap in the Vox menu.\n")
+    }
+    out.push("Log: ")
+    out.push(log_path.clone())
+    out.push("\nConfig: ")
+    out.push(config_path.clone())
+    out.push("\n")
+    out
 }
 
 // One UTF-8 scalar at byte i of b (valid str bytes): (utf16_units, bytes).
@@ -93,11 +196,29 @@ fn toggle_item(title: str, id: i32, on: bool) -> MenuItem {
 // Reload config, separator, Quit Vox (vox.mm:2750-2788).
 // Enabled mirrors upstream NSMenuItem defaults in rebuildMenu: header
 // explicitly disabled (2733); every actionable item enabled.
-pub fn menu_state(cfg: vox.config.Config, recent: Vec<str>, session_ready: bool, tap_ready: bool, last_infer_ms: i64, last_total_ms: i64) -> Vec<MenuItem> {
+// Full diagnostic menu list (2026-12-29 crashfix extension of
+// rebuildMenu): header, sep, [4 status lines + sep when
+// diag.show_details], history top-5 + sep (existing), 5 toggles
+// (existing), sep, Open Accessibility settings… / Open Microphone
+// settings…, [Retry Fn tap only when AX trusted && tap missing],
+// Copy diagnostics, Reveal vox.log in Finder, Open config.json,
+// Reload config, sep, Quit Vox.
+// Header precedence: engine_failed > not-ready > !ax > !tap > Ready
+// (last …) > Ready (hold Fn). With show_details=false the four status
+// lines AND the whole fix block are omitted, reproducing the exact
+// pre-crashfix list (see the menu_state wrapper).
+pub fn menu_state_ex(cfg: vox.config.Config, recent: Vec<str>, last_infer_ms: i64, last_total_ms: i64, diag: Diag) -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
-    let header: str = if !session_ready { "Vox — Loading ANE model…" } else if !tap_ready { "Vox — Waiting for Accessibility…" } else if last_total_ms > 0 { "Vox — Ready (last: ${last_infer_ms}ms infer / ${last_total_ms}ms total)" } else { "Vox — Ready (hold Fn)" }
+    let header: str = if diag.engine_failed { "Vox — Model failed to load (see vox.log)" } else if !diag.engine_ready { "Vox — Loading ANE model…" } else if !diag.ax_trusted { "Vox — Waiting for Accessibility…" } else if !diag.tap_installed { "Vox — Fn tap not installed (see menu)" } else if last_total_ms > 0 { "Vox — Ready (last: ${last_infer_ms}ms infer / ${last_total_ms}ms total)" } else { "Vox — Ready (hold Fn)" }
     items.push(MenuItem { title: header.clone(), kind: KIND_HEADER, id: -1, on: false, enabled: false })
     items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
+    if diag.show_details {
+        items.push(MenuItem { title: ax_status_text(diag.ax_trusted), kind: KIND_HEADER, id: -1, on: false, enabled: false })
+        items.push(MenuItem { title: mic_status_text(diag.mic_status), kind: KIND_HEADER, id: -1, on: false, enabled: false })
+        items.push(MenuItem { title: engine_status_text(diag.engine_ready, diag.engine_failed), kind: KIND_HEADER, id: -1, on: false, enabled: false })
+        items.push(MenuItem { title: tap_status_text(diag.ax_trusted, diag.tap_installed), kind: KIND_HEADER, id: -1, on: false, enabled: false })
+        items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
+    }
     if !recent.is_empty() {
         let n = if recent.len() > 5u64 { 5u64 } else { recent.len() }
         loop (i: u64 = 0) {
@@ -114,11 +235,28 @@ pub fn menu_state(cfg: vox.config.Config, recent: Vec<str>, session_ready: bool,
     items.push(toggle_item("Live transcript", TOGGLE_LIVE, cfg.live_transcript))
     items.push(toggle_item("Sounds", TOGGLE_SOUNDS, cfg.sounds))
     items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
+    if diag.show_details {
+        items.push(MenuItem { title: "Open Accessibility settings…", kind: KIND_PERMISSIONS, id: 0, on: false, enabled: true })
+        items.push(MenuItem { title: "Open Microphone settings…", kind: KIND_PERMISSIONS, id: 1, on: false, enabled: true })
+        if diag.ax_trusted && !diag.tap_installed {
+            items.push(MenuItem { title: "Retry Fn tap", kind: KIND_RETRY_TAP, id: -1, on: false, enabled: true })
+        }
+        items.push(MenuItem { title: "Copy diagnostics", kind: KIND_COPY_DIAG, id: -1, on: false, enabled: true })
+        items.push(MenuItem { title: "Reveal vox.log in Finder", kind: KIND_REVEAL_LOG, id: -1, on: false, enabled: true })
+    }
     items.push(MenuItem { title: "Open config.json", kind: KIND_OPEN, id: -1, on: false, enabled: true })
     items.push(MenuItem { title: "Reload config", kind: KIND_RELOAD, id: -1, on: false, enabled: true })
     items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
     items.push(MenuItem { title: "Quit Vox", kind: KIND_QUIT, id: -1, on: false, enabled: true })
     items
+}
+
+// Pre-crashfix entry kept byte-identical for existing callers/tests:
+// tap_ready doubles as ax_trusted + tap_installed, mic assumed granted,
+// details hidden. Live paths use menu_state_ex + current_diag.
+pub fn menu_state(cfg: vox.config.Config, recent: Vec<str>, session_ready: bool, tap_ready: bool, last_infer_ms: i64, last_total_ms: i64) -> Vec<MenuItem> {
+    let diag = Diag { ax_trusted: tap_ready, mic_status: 3, tap_installed: tap_ready, engine_ready: session_ready, engine_failed: false, show_details: false }
+    menu_state_ex(cfg, recent, last_infer_ms, last_total_ms, diag)
 }
 
 // Apply one menu toggle to a config copy (vox.mm:2659-2694). Unknown ids
