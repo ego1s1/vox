@@ -1,0 +1,64 @@
+namespace vox.seam_tests
+
+// PR4b seam regression: the live tap path (export -> hook_tap_core)
+// must claim the shared box, step the REAL FSM + begin/end verbs, and
+// mutate HUD springs — the exact chain event_tap_cb -> vox_tap_event
+// (state, ev) now drives. Uses hook_tap_core (Env/Fs-free core) so it
+// typechecks outside an export; synthetic trampoline fn is exercised
+// end-to-end by --shim-probe2 (Binary smoke, not a unit test).
+
+test "tap core fn-down begins recording and hud recording mode" {
+    provide { std.sys.Env.Test } {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { vox.Prewarmer } {
+    provide { std.sys.Clock.Live } {
+        let cfg = vox.config.defaults()
+        let st = vox.controller.fresh_state(cfg)
+        let raw = std.hot.try_box_new_shared(move st)
+        let handle: u64 = match raw { .Ok(h) => h, .Err(st) => { let _c = vox.controller.consume_back(.Some(st)); assert false; 0u64 } }
+        let ev_down = vox.TapEvent { typ: 12u32, keycode: 63i64, flags: 8388608u64, tagged: 0u8, _pad: [0u8; 7] }
+        let act = try { vox.controller.hook_tap_core(handle, mut ev_down, 1000000000)? } catch { std.Malformed { .. } => -9 }
+        assert act == 0
+        let taken = std.hot.try_box_take<vox.controller.CtrlState>(handle)
+        let .Some(v1) = taken else { assert false; return }
+        assert v1.recording
+        assert v1.hud.mode == 1u32
+        let back1 = std.hot.try_box_put(handle, move v1)
+        let _p1 = vox.controller.consume_back(move back1)
+        let ev_up = vox.TapEvent { typ: 12u32, keycode: 63i64, flags: 0u64, tagged: 0u8, _pad: [0u8; 7] }
+        let act2 = try { vox.controller.hook_tap_core(handle, mut ev_up, 2000000000)? } catch { std.Malformed { .. } => -9 }
+        assert act2 == 0
+        let taken2 = std.hot.try_box_take<vox.controller.CtrlState>(handle)
+        let .Some(v2) = taken2 else { assert false; return }
+        assert !v2.recording
+        let back2 = std.hot.try_box_put(handle, move v2)
+        let _p2 = vox.controller.consume_back(move back2)
+    }
+    }
+    }
+    }
+    }
+}
+
+test "hud tick export steps springs in boxed state" {
+    provide { std.sys.Env.Test } {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+        let cfg = vox.config.defaults()
+        let st = vox.controller.fresh_state(cfg)
+        let raw = std.hot.try_box_new_shared(move st)
+        let handle: u64 = match raw { .Ok(h) => h, .Err(st) => { let _c = vox.controller.consume_back(.Some(st)); assert false; 0u64 } }
+        let snap = vox.VoxHudState { bar_pos: [0.14; 9], bar_vel: [0.0; 9], scale: 0.72, scale_vel: 0.0, opacity: 0.0, rim_flash: 0.0, aura: 0.0, phase: 0.0, check_prog: 0.0, pill_w: 116.0, pill_w_vel: 0.0, pill_h: 34.0, pill_h_vel: 0.0, text_alpha: 0.0, text_pulse: 0.0, scroll_y: 0.0, scroll_vel: 0.0, measured_text_h: 0.0, peak_text_h: 0.0, has_live_text: false, _pad0: [0u8; 3], mode: 0u32, locked: false, _pad1: [0u8; 3] }
+        let rc = vox.controller.on_hud_tick(handle, mut snap, 0.016)
+        assert rc == 0
+        let taken = std.hot.try_box_take<vox.controller.CtrlState>(handle)
+        let .Some(v) = taken else { assert false; return }
+        assert v.hud.scale != 0.72
+        let back = std.hot.try_box_put(handle, move v)
+        let _pb = vox.controller.consume_back(move back)
+        let _ = snap
+    }
+    }
+    }
+}

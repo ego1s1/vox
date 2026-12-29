@@ -1,0 +1,57 @@
+namespace vox.log
+
+pub fn pad2(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    if s.len() == 1u64 {
+        let out: str = "0"
+        out.push(s.clone())
+        return out
+    }
+    s
+}
+
+pub fn pad3(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    if s.len() == 1u64 {
+        let out: str = "00"
+        out.push(s.clone())
+        return out
+    }
+    if s.len() == 2u64 {
+        let out: str = "0"
+        out.push(s.clone())
+        return out
+    }
+    s
+}
+
+pub fn format_vlog_prefix(wall_ns: i64, zone_offset_secs: i64) -> str {
+    let shifted = std.time.at_offset(std.time.Timestamp { ns: wall_ns }, zone_offset_secs)
+    let tod = shifted.time
+    let ms = (tod.nano / 1000000u32).to_i64()
+    let out: str = ""
+    out.push(pad2(tod.hour.to_i64()))
+    out.push(":")
+    out.push(pad2(tod.minute.to_i64()))
+    out.push(":")
+    out.push(pad2(tod.second.to_i64()))
+    out.push(".")
+    out.push(pad3(ms))
+    out.push(" vox: ")
+    out
+}
+
+pub fn format_vlog_line(wall_ns: i64, zone_offset_secs: i64, msg: str) -> str {
+    let out = format_vlog_prefix(wall_ns, zone_offset_secs)
+    out.push(msg.clone())
+    out.push("\n")
+    out
+}
+
+pub fn vlog_line(msg: str) -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(ts) catch { std.sys.IoError { .. } => 0i64 }
+    format_vlog_line(ts.ns, off, msg.clone())
+}

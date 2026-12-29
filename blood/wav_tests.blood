@@ -1,0 +1,125 @@
+namespace vox.wav_tests
+
+fn push_u16le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 255u16).to_u8())
+    v.push(((x >> 8u16) & 255u16).to_u8())
+}
+
+fn push_u32le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push(((x >> 24u32) & 255u32).to_u8())
+}
+
+fn push_tag(mut v: Vec<u8>, tag: str) {
+    let b = std.bytes.of_str(tag)
+    loop (i: u64 = 0) {
+        if i >= 4u64 {
+            break
+        }
+        v.push(b.get_cloned(i) ?? 0u8)
+        continue(i + 1u64)
+    }
+}
+
+fn make_wav(fmt: u16, ch: u16, sr: u32, bits: u16, data: Vec<u8>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    push_tag(mut v, "RIFF")
+    push_u32le(mut v, 36u32 + data.len().to_u32())
+    push_tag(mut v, "WAVE")
+    push_tag(mut v, "fmt ")
+    push_u32le(mut v, 16u32)
+    push_u16le(mut v, fmt)
+    push_u16le(mut v, ch)
+    push_u32le(mut v, sr)
+    push_u32le(mut v, sr * ch.to_u32() * (bits / 8u16).to_u32())
+    push_u16le(mut v, ch * bits)
+    push_u16le(mut v, bits)
+    push_tag(mut v, "data")
+    push_u32le(mut v, data.len().to_u32())
+    for byte in data {
+        v.push(byte)
+    }
+    v
+}
+
+fn ok_samples(move r: Result<Vec<f32>, vox.wav.WavError>) -> Vec<f32> {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(_) => [],
+    }
+}
+
+fn is_err(r: Result<Vec<f32>, vox.wav.WavError>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "mono 16k 16bit" {
+    let data: Vec<u8> = []
+    push_u16le(mut data, 0u16)
+    push_u16le(mut data, 16384u16)
+    push_u16le(mut data, 32767u16)
+    push_u16le(mut data, 32768u16)
+    let wav = make_wav(1u16, 1u16, 16000u32, 16u16, data.clone())
+    let s = ok_samples(vox.wav.parse_wav(wav.clone()))
+    assert s.len() == 4u64
+    assert s.get_cloned(0) == .Some(0.0f32)
+    assert s.get_cloned(1) == .Some(0.5f32)
+    assert s.get_cloned(2) == .Some(0.9999695f32)
+    assert s.get_cloned(3) == .Some(-1.0f32)
+}
+
+test "stereo 44k channel mean sample rate ignored" {
+    let data: Vec<u8> = []
+    push_u16le(mut data, 16384u16)
+    push_u16le(mut data, 0u16)
+    push_u16le(mut data, 16384u16)
+    push_u16le(mut data, 16384u16)
+    let wav = make_wav(1u16, 2u16, 44100u32, 16u16, data.clone())
+    let s = ok_samples(vox.wav.parse_wav(wav.clone()))
+    assert s.len() == 2u64
+    assert s.get_cloned(0) == .Some(0.25f32)
+    assert s.get_cloned(1) == .Some(0.5f32)
+}
+
+test "fmt3 float32" {
+    let data: Vec<u8> = []
+    push_u32le(mut data, 1065353216u32)
+    push_u32le(mut data, 3204448256u32)
+    let wav = make_wav(3u16, 1u16, 16000u32, 32u16, data.clone())
+    let s = ok_samples(vox.wav.parse_wav(wav.clone()))
+    assert s.len() == 2u64
+    assert s.get_cloned(0) == .Some(1.0f32)
+    assert s.get_cloned(1) == .Some(-0.5f32)
+}
+
+test "8bit yields zeros quirk" {
+    let data: Vec<u8> = [128u8, 0u8, 255u8]
+    let wav = make_wav(1u16, 1u16, 16000u32, 8u16, data)
+    let s = ok_samples(vox.wav.parse_wav(wav.clone()))
+    assert s.len() == 3u64
+    assert s.get_cloned(0) == .Some(0.0f32)
+    assert s.get_cloned(1) == .Some(0.0f32)
+    assert s.get_cloned(2) == .Some(0.0f32)
+}
+
+test "truncated and non-riff are errors" {
+    assert is_err(vox.wav.parse_wav([]))
+    assert is_err(vox.wav.parse_wav([82u8, 73u8, 70u8, 70u8]))
+    let junk: Vec<u8> = []
+    loop (i: u64 = 0) {
+        if i >= 44u64 {
+            break
+        }
+        junk.push(65u8)
+        continue(i + 1u64)
+    }
+    assert is_err(vox.wav.parse_wav(junk.clone()))
+    let good = make_wav(1u16, 1u16, 16000u32, 16u16, [0u8, 0u8])
+    let cut = good.slice(0u64, 20u64)
+    assert is_err(vox.wav.parse_wav(cut.clone()))
+}

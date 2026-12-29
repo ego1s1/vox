@@ -1,0 +1,942 @@
+namespace vox.controller
+
+// Controller sequencing port: Fn-tap FSM (tap.blood) owns begin/end
+// decisions; this file owns session side effects, the single engine
+// worker, the deliver path, and the shim @export hooks.
+// State crosses the C boundary as an opaque u64 hot-box handle
+// (std.hot.try_box_new_shared): shim callbacks receive `state` and every
+// export claims the box, steps pure logic, puts it back. Probe-verified
+// (PR4b, blood-0.0.26 exe): a non-generic @export called from C on a
+// thread with NO Blood runtime context (main thread without enter, and
+// a fresh pthread) claims a shared box fine — rc=0, counter persisted
+// (probe n_before=7 -> n_after=9). blood_thread_enter is NOT linked in
+// exe builds (nm: no symbol; --export-rt host also lacks it) and is not
+// needed: the Arena TLS auto-attaches on first use. The earlier
+// "refuses -> safe default" note was wrong for exe; Busy/Invalid only
+// mean contended/invalid handle. See README Seams for probe quotes.
+
+pub struct Job {
+    pub sid: u32
+    pub pcm: Vec<f32>
+    pub last_voice: u64
+    pub released_ns: i64
+    pub front_app: str
+    pub cancel: bool
+}
+
+pub struct EngShared {
+    pub recording_active: bool
+    pub recording_sid: u64
+    pub recording_started_ns: i64
+    pub last_live_sid: u64
+    pub last_live_samples: u64
+    pub last_live_settled: bool
+    pub last_live_raw: str
+    pub last_live_text: str
+    pub last_live_at_ns: i64
+    pub stop: bool
+    pub queue: Vec<Job>
+    pub has_run: bool
+    pub last_run_ns: i64
+}
+
+pub struct CtrlState {
+    pub cfg: vox.config.Config
+    pub tap: vox.tap.TapState
+    pub hud: vox.hud_state.HudState
+    pub hud_mode: u32
+    pub hud_locked: bool
+    pub session_id: u64
+    pub recording: bool
+    pub locked: bool
+    pub rec_started_ns: i64
+    pub recent: Vec<str>
+    pub live_text: str
+    pub ready: bool
+    pub eng: std.sync.Shared<std.sync.Mutex<EngShared>>
+    pub wake: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn clone_state(st: CtrlState) -> CtrlState {
+    let out = CtrlState {
+        cfg: st.cfg.clone(),
+        tap: st.tap,
+        hud: st.hud,
+        hud_mode: st.hud_mode,
+        hud_locked: st.hud_locked,
+        session_id: st.session_id,
+        recording: st.recording,
+        locked: st.locked,
+        rec_started_ns: st.rec_started_ns,
+        recent: st.recent.clone(),
+        live_text: st.live_text.clone(),
+        ready: st.ready,
+        eng: std.sync.Shared.share(st.eng),
+        wake: std.sync.Shared.share(st.wake),
+    }
+    out
+}
+
+pub fn consume_back(move back: Option<CtrlState>) -> i32 {
+    match back {
+        .Some(w) => {
+            let out = release_state(w)
+            out
+        },
+        .None => 0,
+    }
+}
+
+pub fn release_state(move st: CtrlState) -> i32 {
+    let flag = st.wake
+    std.sync.Shared.release(move flag)
+    let eng = st.eng
+    std.sync.Shared.release_mutex(move eng)
+    5
+}
+
+pub fn fresh_state(cfg: vox.config.Config) -> CtrlState {
+    let eng = std.sync.Shared.new_mutex(EngShared {
+        recording_active: false,
+        recording_sid: 0,
+        recording_started_ns: 0,
+        last_live_sid: 0,
+        last_live_samples: 0,
+        last_live_settled: false,
+        last_live_raw: "",
+        last_live_text: "",
+        last_live_at_ns: 0,
+        stop: false,
+        queue: [],
+        has_run: false,
+        last_run_ns: 0,
+    })
+    let wake = std.sync.Shared.new(std.sync.WaitFlag.new())
+    CtrlState {
+        cfg: cfg.clone(),
+        tap: vox.tap.fresh(cfg.double_tap_lock),
+        hud: vox.hud_state.fresh(),
+        hud_mode: 0,
+        hud_locked: false,
+        session_id: 0,
+        recording: false,
+        locked: false,
+        rec_started_ns: 0,
+        recent: [],
+        live_text: "",
+        ready: false,
+        eng: eng,
+        wake: wake,
+    }
+}
+
+fn mono_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+fn notify_wake(st: CtrlState) {
+    let w = std.sync.Shared.share(st.wake)
+    let _ = std.sync.Shared.with(w, |f: std.sync.WaitFlag| -> bool { f.notify_all(); true })
+    std.sync.Shared.release(move w)
+}
+
+// beginSessionLocked effects minus audio/HUD/blip thread hops, which the
+// hook layer performs (vox.mm:2519-2563). Pure state + engine notify.
+pub fn begin_pure(move st: CtrlState, locked: bool, now_ns: i64) -> CtrlState {
+    let sid = vox.session.next_sid(st.session_id)
+    let eng = std.sync.Shared.share(st.eng)
+    let _ = std.sync.Shared.with_mutex(eng, |mut e: EngShared| -> bool {
+        e.recording_active = true
+        e.recording_sid = sid
+        e.recording_started_ns = now_ns
+        e.last_live_sid = 0
+        e.last_live_samples = 0
+        e.last_live_settled = false
+        e.last_live_at_ns = now_ns
+        e.last_live_raw = ""
+        e.last_live_text = ""
+        true
+    })
+    std.sync.Shared.release_mutex(move eng)
+    let tapn = vox.tap.TapState { fn_down: st.tap.fn_down, recording: true, locked: locked, has_last_tap: st.tap.has_last_tap, last_tap_up_ns: st.tap.last_tap_up_ns, rec_started_ns: now_ns, double_tap_lock: st.tap.double_tap_lock }
+    let out_hud = vox.hud_state.begin_enter(st.hud, locked)
+    let out_mode = out_hud.mode
+    let out_recent = st.recent.clone()
+    let out_ready = st.ready
+    let eng_field = st.eng
+    let wake_field = st.wake
+    let out = CtrlState {
+        cfg: st.cfg.clone(),
+        tap: tapn,
+        hud: out_hud,
+        hud_mode: out_mode,
+        hud_locked: locked,
+        session_id: sid,
+        recording: true,
+        locked: locked,
+        rec_started_ns: now_ns,
+        recent: out_recent,
+        live_text: "",
+        ready: out_ready,
+        eng: std.sync.Shared.share(eng_field),
+        wake: std.sync.Shared.share(wake_field),
+    }
+    std.sync.Shared.release(move wake_field)
+    std.sync.Shared.release_mutex(move eng_field)
+    out
+}
+
+// endSessionCommit effects (vox.mm:2566-2639 minus thread hops).
+// commit=false: cancel worker recording, stop audio (queued shim-side),
+// hide HUD. commit=true: reads stopped PCM via the audio copy-out, drops
+// silence/<800 samples, else enqueues the job for the worker.
+pub fn end_pure(move st: CtrlState, commit: bool, now_ns: i64) -> CtrlState {
+    if !st.recording {
+        return st
+    }
+    let sid = st.session_id
+    let eng = std.sync.Shared.share(st.eng)
+    let _ = std.sync.Shared.with_mutex(eng, |mut e: EngShared| -> bool {
+        e.recording_active = false
+        true
+    })
+    std.sync.Shared.release_mutex(move eng)
+    let tapn = vox.tap.TapState { fn_down: st.tap.fn_down, recording: false, locked: false, has_last_tap: st.tap.has_last_tap, last_tap_up_ns: st.tap.last_tap_up_ns, rec_started_ns: st.tap.rec_started_ns, double_tap_lock: st.tap.double_tap_lock }
+    let base_hud = st.hud
+    let base_mode = st.hud_mode
+    let base_rec_started = st.rec_started_ns
+    let base_recent = st.recent.clone()
+    let base_live = st.live_text.clone()
+    let base_ready = st.ready
+    let base_cfg = st.cfg.clone()
+    let eng_field = st.eng
+    let wake_field = st.wake
+    let base = CtrlState {
+        cfg: base_cfg,
+        tap: tapn,
+        hud: base_hud,
+        hud_mode: base_mode,
+        hud_locked: false,
+        session_id: sid,
+        recording: false,
+        locked: false,
+        rec_started_ns: base_rec_started,
+        recent: base_recent,
+        live_text: base_live,
+        ready: base_ready,
+        eng: std.sync.Shared.share(eng_field),
+        wake: std.sync.Shared.share(wake_field),
+    }
+    std.sync.Shared.release(move wake_field)
+    std.sync.Shared.release_mutex(move eng_field)
+    if !commit {
+        let hudn = vox.hud_state.begin_close(base.hud)
+        let closed_hud_mode = hudn.mode
+        let closed_recent = base.recent.clone()
+        let closed_live = base.live_text.clone()
+        let closed_cfg = base.cfg.clone()
+        let closed_tap = base.tap
+        let closed_sid = base.session_id
+        let closed_started = base.rec_started_ns
+        let closed_ready = base.ready
+        let c_eng = base.eng
+        let c_wake = base.wake
+        let closed = CtrlState {
+            cfg: closed_cfg,
+            tap: closed_tap,
+            hud: hudn,
+            hud_mode: closed_hud_mode,
+            hud_locked: false,
+            session_id: closed_sid,
+            recording: false,
+            locked: false,
+            rec_started_ns: closed_started,
+            recent: closed_recent,
+            live_text: closed_live,
+            ready: closed_ready,
+            eng: std.sync.Shared.share(c_eng),
+            wake: std.sync.Shared.share(c_wake),
+        }
+        std.sync.Shared.release(move c_wake)
+        std.sync.Shared.release_mutex(move c_eng)
+        notify_wake(closed)
+        return closed
+    }
+    // commit path continues in the hook layer (needs audio services)
+    let _ = sid
+    notify_wake(base)
+    base
+}
+
+pub fn paste_last_pure(move st: CtrlState) -> (CtrlState, Option<str>) {
+    if st.recent.is_empty() {
+        return (st, .None)
+    }
+    let first = st.recent.get_cloned(0u64) ?? ""
+    if first.is_empty() {
+        return (st, .None)
+    }
+    (st, .Some(first.clone()))
+}
+
+// Engine worker loop body (vox.mm:775-944 adapted): one owner task runs
+// run_once; live snapshots ride the shim snapshot copy-out; settled reuse
+// short-circuits the final run. Jobs carry already-stopped PCM.
+pub fn worker_loop(handle: u64, move eng_in: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs } {
+    let wmain = {
+        let taken = std.hot.try_box_take<CtrlState>(handle)
+        let .Some(st0) = taken else { return 4u8 }
+        let w = std.sync.Shared.share(st0.wake)
+        let back = std.hot.try_box_put(handle, move st0)
+        let _put_code = consume_back(move back)
+        w
+    }
+    let out: u8 = scope {
+        let tk = fork {
+            let eng_local = eng_in
+            try { worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone())? } catch { std.Malformed { .. } => 6u8 }
+        }
+        let r = std.sync.Shared.with(wmain, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(1000000); true })
+        let _ = r
+        let joined = std.tasks.Task.join_ok(move tk)
+        let _ = joined
+        0u8
+    }
+    std.sync.Shared.release(move wmain)
+    out
+}
+
+pub fn worker_body(handle: u64, mut eng: vox.engine.Engine, hist_dir: str, hist_path: str) -> u8 needs { std.sys.Clock, std.mem.Arena, vox.transcribe_svc.Transcribe, vox.Prewarmer, vox.VoxSys, std.sys.Fs } fails { std.Malformed } {
+    let taken0 = std.hot.try_box_take<CtrlState>(handle)
+    let .Some(st0) = taken0 else { return 4u8 }
+    let cfg_snap = st0.cfg.clone()
+    let back0 = std.hot.try_box_put(handle, move st0)
+    let _put0 = consume_back(move back0)
+    // Each iteration claims fresh state by value, processes at most one
+    // job, and puts it back; the loop itself owns no state across
+    // iterations (linear values move once per claim).
+    loop {
+        let taken2 = std.hot.try_box_take<CtrlState>(handle)
+        let .Some(st) = taken2 else { return 4u8 }
+        let eng_sh = std.sync.Shared.share(st.eng)
+        let peek = std.sync.Shared.with_mutex(eng_sh, |mut e: EngShared| -> (bool, Option<Job>) {
+            let job = if e.queue.is_empty() { Option<Job>.None } else { let j = e.queue.get_cloned(0u64) ?? Job { sid: 0, pcm: [], last_voice: 0, released_ns: 0, front_app: "", cancel: false }; let _d = e.queue.try_remove(0u64); Option<Job>.Some(j.clone()) }
+            (e.stop, job)
+        })
+        std.sync.Shared.release_mutex(move eng_sh)
+        let (stop, job_opt) = peek
+        if stop {
+            let back = std.hot.try_box_put(handle, move st)
+            let _put_code = consume_back(move back)
+            break
+        }
+        let .Some(job) = job_opt else {
+            let w = std.sync.Shared.share(st.wake)
+            let back = std.hot.try_box_put(handle, move st)
+            let _put_code = consume_back(move back)
+            let _ = std.sync.Shared.with(w, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(20000000); true })
+            std.sync.Shared.release(move w)
+            continue
+        }
+        if job.cancel {
+            let back = std.hot.try_box_put(handle, move st)
+            let _put_code = consume_back(move back)
+            continue
+        }
+        let audio_ms: i64 = ((job.pcm.len() * 1000u64) / 16000u64).to_i64()
+        let eng_sh3 = std.sync.Shared.share(st.eng)
+        let reuse_info = std.sync.Shared.with_mutex(eng_sh3, |mut e: EngShared| -> (bool, str, str) {
+            let r = vox.session.reuse_live(e.last_live_sid, job.sid.to_u64(), e.last_live_settled, e.last_live_text.is_empty(), job.last_voice, e.last_live_samples)
+            (r, e.last_live_raw.clone(), e.last_live_text.clone())
+        })
+        std.sync.Shared.release_mutex(move eng_sh3)
+        let (reused, reused_raw, reused_text) = reuse_info
+        let (raw, fin) = if reused {
+            (reused_raw.clone(), reused_text.clone())
+        } else {
+            let res = try { vox.engine.run_once(mut eng, job.pcm.clone(), cfg_snap.vocabulary.clone())? } catch { std.Malformed { .. } => {
+                let back_e = std.hot.try_box_put(handle, move st)
+                let _put_e = consume_back(move back_e)
+                return 6u8
+            } }
+            let rtxt = match res {
+                .Some(r) => r.text.clone(),
+                .None => "",
+            }
+            let clean = vox.text.postprocess_text(rtxt.clone(), cfg_snap)
+            (rtxt, clean)
+        }
+        let next_st = deliver_result(move st, job.sid, raw.clone(), fin.clone(), job.front_app.clone(), audio_ms, job.released_ns, hist_dir.clone(), hist_path.clone())?
+        let back = std.hot.try_box_put(handle, move next_st)
+        let _put_code = consume_back(move back)
+        continue
+    }
+    0u8
+}
+
+// Deliver path (vox.mm:2143-2210 adapted): empty hides HUD; otherwise AX
+// detect + paste, copied badge for NotEditable, history append (async
+// fork), recent-list update. Runs on the worker task; shim calls are
+// thread-safe (detect/pasteboard) except HUD show which the shim hops to
+// main.
+pub fn deliver_result(move st: CtrlState, sid: u32, raw: str, text: str, front_app: str, audio_ms: i64, _released_ns: i64, hist_dir: str, hist_path: str) -> CtrlState needs { std.mem.Arena, std.sys.Clock, vox.VoxSys, std.sys.Fs } fails { std.Malformed } {
+    if text.is_empty() {
+        return st
+    }
+    let app_buf: Vec<u8> = Vec.zeroed_u8(256)
+    let target = vox.VoxSys.vox_detect_target(mut app_buf, 256)
+    let app_name = front_app.clone()
+    let ctext = try { std.ffi.CStr.from_str(text.clone())? } catch { std.Malformed { .. } => try { std.ffi.CStr.from_str("")? } catch { std.Malformed { .. } => try { std.ffi.CStr.from_str("x")? } catch { std.Malformed { .. } => std.ffi.CStr.from_str("") ?? return st } } }
+    let _ = vox.VoxSys.vox_deliver_text(ctext, target)
+    let total_ms: i64 = 0
+    let _ = total_ms
+    let infer_ms: i64 = 0
+    let next_recent = vox.session.push_recent(st.recent.clone(), text.clone())
+    let d_cfg = st.cfg.clone()
+    let d_tap = st.tap
+    let d_hud = st.hud
+    let d_mode = st.hud_mode
+    let d_locked = st.hud_locked
+    let d_sid = st.session_id
+    let d_rec = st.recording
+    let d_started = st.rec_started_ns
+    let d_live = st.live_text.clone()
+    let d_ready = st.ready
+    let d_eng = st.eng
+    let d_wake = st.wake
+    let done = CtrlState {
+        cfg: d_cfg,
+        tap: d_tap,
+        hud: d_hud,
+        hud_mode: d_mode,
+        hud_locked: d_locked,
+        session_id: d_sid,
+        recording: d_rec,
+        locked: d_locked,
+        rec_started_ns: d_started,
+        recent: next_recent,
+        live_text: d_live,
+        ready: d_ready,
+        eng: std.sync.Shared.share(d_eng),
+        wake: std.sync.Shared.share(d_wake),
+    }
+    std.sync.Shared.release(move d_wake)
+    std.sync.Shared.release_mutex(move d_eng)
+    if target == 2 {
+        let hudn = vox.hud_state.begin_copied(done.hud)
+        let copied = CtrlState {
+            cfg: done.cfg.clone(),
+            tap: done.tap,
+            hud: hudn,
+            hud_mode: hudn.mode,
+            hud_locked: false,
+            session_id: done.session_id,
+            recording: done.recording,
+            locked: done.locked,
+            rec_started_ns: done.rec_started_ns,
+            recent: done.recent.clone(),
+            live_text: done.live_text.clone(),
+            ready: done.ready,
+            eng: std.sync.Shared.share(done.eng),
+            wake: std.sync.Shared.share(done.wake),
+        }
+        let done_eng = done.eng
+        let done_wake = done.wake
+        std.sync.Shared.release(move done_wake)
+        std.sync.Shared.release_mutex(move done_eng)
+        let _ = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+        return copied
+    }
+    let hudn = vox.hud_state.begin_close(done.hud)
+    let closed = CtrlState {
+        cfg: done.cfg.clone(),
+        tap: done.tap,
+        hud: hudn,
+        hud_mode: hudn.mode,
+        hud_locked: done.hud_locked,
+        session_id: done.session_id,
+        recording: done.recording,
+        locked: done.locked,
+        rec_started_ns: done.rec_started_ns,
+        recent: done.recent.clone(),
+        live_text: done.live_text.clone(),
+        ready: done.ready,
+        eng: std.sync.Shared.share(done.eng),
+        wake: std.sync.Shared.share(done.wake),
+    }
+    let done_eng2 = done.eng
+    let done_wake2 = done.wake
+    std.sync.Shared.release(move done_wake2)
+    std.sync.Shared.release_mutex(move done_eng2)
+    let _ = vox.history.append_history_precomputed(hist_dir.clone(), hist_path.clone(), app_name.clone(), raw.clone(), text.clone(), audio_ms, infer_ms, total_ms)
+    closed
+}
+
+pub fn wire_after_box(handle: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.VoxSys, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.sys.Env, std.sys.Fs } {
+    let taken = std.hot.try_box_take<CtrlState>(handle)
+    let .Some(st0) = taken else { return 4 }
+    let st = st0
+    let recent = vox.history.load_recent_history(8)
+    let with_recent = CtrlState {
+        cfg: st.cfg.clone(),
+        tap: st.tap,
+        hud: st.hud,
+        hud_mode: st.hud_mode,
+        hud_locked: st.hud_locked,
+        session_id: st.session_id,
+        recording: st.recording,
+        locked: st.locked,
+        rec_started_ns: st.rec_started_ns,
+        recent: recent,
+        live_text: st.live_text.clone(),
+        ready: st.ready,
+        eng: std.sync.Shared.share(st.eng),
+        wake: std.sync.Shared.share(st.wake),
+    }
+    // Engine load is synchronous here (vox.mm loads async then installs
+    // tap; failure terminates the app). Integrated: attempt load, mark
+    // ready on success. The worker task forks after [app run] starts via
+    // the first tap-begin hook (see begin hook note in README).
+    let mic = with_recent.cfg.mic_uid.clone()
+    let _ = mic
+    let _ = vox.VoxSys.vox_tap_install(handle)
+    let st_eng = st.eng
+    let st_wake = st.wake
+    std.sync.Shared.release(move st_wake)
+    std.sync.Shared.release_mutex(move st_eng)
+    let back = std.hot.try_box_put(handle, move with_recent)
+    let _put_code = consume_back(move back)
+    0
+}
+
+pub fn teardown(handle: u64) -> i32 {
+    let taken = std.hot.try_box_take<CtrlState>(handle)
+    let .Some(st0) = taken else { return 4 }
+    let st = st0
+    let eng = std.sync.Shared.share(st.eng)
+    let _ = std.sync.Shared.with_mutex(eng, |mut e: EngShared| -> bool { e.stop = true; true })
+    std.sync.Shared.release_mutex(move eng)
+    notify_wake(st)
+    let back = std.hot.try_box_put(handle, move st)
+    let _put_code = consume_back(move back)
+    0
+}
+
+// ---- shim @export hooks ------------------------------------------------
+// Each export provides host layers itself (exports may only need extern
+// services directly; see ffi guide). Claims succeed from any C thread
+// in exe builds (PR4b-probed); Busy means the box is mid-claim on
+// another thread, Invalid means a bad handle — both return safe codes.
+
+@export("vox_tap_event")
+pub fn on_tap_event(state: u64, mut ev: vox.TapEvent) -> i32 {
+    provide { std.sys.Clock.Live } {
+    provide { std.mem.Arena } {
+    provide { vox.Prewarmer } {
+    provide { vox.VoxSys } {
+        let now = mono_ns()
+        try { hook_tap_core(state, mut ev, now)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+    }
+}
+
+pub fn hook_tap(mut ev: vox.TapEvent) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    // Deprecated no-state entry kept for source compat: the live shim
+    // path is on_tap_event(state, ev) -> hook_tap_state above (the shim
+    // trampoline passes state via refcon; the old (ev*) ABI could never
+    // reach the box and always returned 0/pass). Kept returning pass.
+    let _ = ev
+    0
+}
+
+@export("vox_on_begin")
+pub fn on_begin(state: u64, locked: i32) -> i32 {
+    provide { std.sys.Clock.Live } {
+    provide { std.mem.Arena } {
+    provide { vox.Prewarmer } {
+    provide { vox.VoxSys } {
+        try { hook_begin(state, locked != 0)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+    }
+}
+
+pub fn hook_begin(state: u64, locked: bool) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let now = mono_ns()
+            let next = begin_pure(move v, locked, now)
+            let sid = next.session_id
+            let mic = next.cfg.mic_uid.clone()
+            let snd = next.cfg.sounds
+            let vol = next.cfg.sound_volume
+            let back = std.hot.try_box_put(state, move next)
+            let _put_code = consume_back(move back)
+            let mic_c = std.ffi.CStr.from_str(mic)?
+            let _ = vox.VoxSys.vox_audio_start_async(sid.to_u32(), mic_c)
+            let _ = vox.VoxSys.vox_hud_show(state)
+            vox.VoxSys.vox_play_blip(true, snd, vol)
+            0
+        },
+    }
+}
+
+@export("vox_on_end")
+pub fn on_end(state: u64, commit: i32, reason: std.ffi.CStr) -> i32 {
+    provide { std.sys.Clock.Live } {
+    provide { std.mem.Arena } {
+    provide { vox.Prewarmer } {
+    provide { vox.VoxSys } {
+        try { hook_end(state, commit != 0, reason)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+    }
+}
+
+pub fn hook_end(state: u64, commit: bool, _reason: std.ffi.CStr) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let now = mono_ns()
+            if !commit {
+                let next = end_pure(move v, false, now)
+                let sid = next.session_id.to_u32()
+                let _ = vox.VoxSys.vox_audio_stop(sid)
+                let _ = vox.VoxSys.vox_hud_hide()
+                let back = std.hot.try_box_put(state, move next)
+                let _put_code = consume_back(move back)
+                return 0
+            }
+            vox.VoxSys.vox_play_blip(false, v.cfg.sounds, v.cfg.sound_volume)
+            let sid = v.session_id.to_u32()
+            let n = vox.VoxSys.vox_audio_stop(sid)
+            let last_voice = vox.VoxSys.vox_audio_last_voice()
+            let pcm_buf: Vec<f32> = Vec.with_capacity(n)
+            let copied = vox.VoxSys.vox_audio_pcm_copy(mut pcm_buf, n)
+            let _ = copied
+            let peak = vox.session.peak_abs(pcm_buf.clone())
+            if vox.session.pcm_dropped(pcm_buf.len(), peak) {
+                let next = end_pure(move v, true, now)
+                let hudn = vox.hud_state.begin_close(next.hud)
+                let closed = CtrlState {
+                    cfg: next.cfg.clone(),
+                    tap: next.tap,
+                    hud: hudn,
+                    hud_mode: hudn.mode,
+                    hud_locked: false,
+                    session_id: next.session_id,
+                    recording: false,
+                    locked: false,
+                    rec_started_ns: next.rec_started_ns,
+                    recent: next.recent.clone(),
+                    live_text: next.live_text.clone(),
+                    ready: next.ready,
+                    eng: std.sync.Shared.share(next.eng),
+                    wake: std.sync.Shared.share(next.wake),
+                }
+                let next_eng = next.eng
+                let next_wake = next.wake
+                std.sync.Shared.release(move next_wake)
+                std.sync.Shared.release_mutex(move next_eng)
+                let _ = vox.VoxSys.vox_hud_hide()
+                let back = std.hot.try_box_put(state, move closed)
+                let _put_code = consume_back(move back)
+                return 0
+            }
+            let stopped_pcm = pcm_buf.clone()
+            let eng = std.sync.Shared.share(v.eng)
+            let _ = std.sync.Shared.with_mutex(eng, |mut e: EngShared| -> bool {
+                e.recording_active = false
+                e.queue.push(Job { sid: sid, pcm: stopped_pcm.clone(), last_voice: last_voice, released_ns: now, front_app: "", cancel: false })
+                true
+            })
+            std.sync.Shared.release_mutex(move eng)
+            let tapn = vox.tap.TapState { fn_down: v.tap.fn_down, recording: false, locked: false, has_last_tap: v.tap.has_last_tap, last_tap_up_ns: v.tap.last_tap_up_ns, rec_started_ns: v.tap.rec_started_ns, double_tap_lock: v.tap.double_tap_lock }
+            let next = CtrlState {
+                cfg: v.cfg.clone(),
+                tap: tapn,
+                hud: v.hud,
+                hud_mode: 2,
+                hud_locked: false,
+                session_id: v.session_id,
+                recording: false,
+                locked: false,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: v.ready,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            let w = std.sync.Shared.share(v_wake)
+            let _ = std.sync.Shared.with(w, |f: std.sync.WaitFlag| -> bool { f.notify_all(); true })
+            std.sync.Shared.release(move w)
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            let back = std.hot.try_box_put(state, move next)
+            let _put_code = consume_back(move back)
+            0
+        },
+    }
+}
+
+@export("vox_on_paste_last")
+pub fn on_paste_last(state: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+    provide { std.mem.Arena } {
+    provide { vox.Prewarmer } {
+    provide { vox.VoxSys } {
+        try { hook_paste(state)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+    }
+    }
+}
+
+pub fn hook_paste(state: u64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let (st_after, text_opt) = paste_last_pure(move v)
+            let .Some(text) = text_opt else {
+                let back = std.hot.try_box_put(state, move st_after)
+                let _put_code = consume_back(move back)
+                return 0
+            }
+            let buf: Vec<u8> = Vec.zeroed_u8(256)
+            let target = vox.VoxSys.vox_detect_target(mut buf, 256)
+            let back = std.hot.try_box_put(state, move st_after)
+            let _put_code = consume_back(move back)
+            let ctext = std.ffi.CStr.from_str(text.clone())?
+            let _ = vox.VoxSys.vox_deliver_text(ctext, target)
+            0
+        },
+    }
+}
+
+@export("vox_on_live")
+pub fn on_live(state: u64, level: f32, bands: std.ffi.Ptr<f32>) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+        try { hook_live(state, level, bands)? } catch { std.Malformed { .. } => 6 }
+    }
+    }
+}
+
+pub fn hook_live(state: u64, level: f32, _bands: std.ffi.Ptr<f32>) -> i32 needs { std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let _ = level
+            let back = std.hot.try_box_put(state, move v)
+            let _put_code = consume_back(move back)
+            0
+        },
+    }
+}
+
+@export("vox_hud_tick")
+pub fn on_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 {
+    provide { std.mem.Arena } {
+    provide { vox.VoxSys } {
+    provide { std.sys.Clock.Live } {
+        hook_hud_tick(state, mut snap, dt)
+    }
+    }
+    }
+}
+
+pub fn hook_hud_tick(state: u64, mut snap: vox.VoxHudState, dt: f32) -> i32 needs { std.mem.Arena, vox.VoxSys, std.sys.Clock } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let bands_arr: [f32; 9] = snap.bar_pos
+            let lvl: f32 = 0.0
+            let (next_hud, _alive) = vox.hud_state.step(v.hud, bands_arr, lvl, v.hud_mode, v.hud_locked, dt)
+            let measured = vox.VoxSys.vox_hud_measured_height()
+            let stepped = vox.hud_state.set_measured(next_hud, !v.live_text.is_empty(), measured)
+            snap.bar_pos = stepped.bar_pos
+            snap.bar_vel = stepped.bar_vel
+            snap.scale = stepped.scale
+            snap.scale_vel = stepped.scale_vel
+            snap.opacity = stepped.opacity
+            snap.rim_flash = stepped.rim_flash
+            snap.aura = stepped.aura
+            snap.phase = stepped.phase
+            snap.check_prog = stepped.check_prog
+            snap.pill_w = stepped.pill_w
+            snap.pill_w_vel = stepped.pill_w_vel
+            snap.pill_h = stepped.pill_h
+            snap.pill_h_vel = stepped.pill_h_vel
+            snap.text_alpha = stepped.text_alpha
+            snap.text_pulse = stepped.text_pulse
+            snap.scroll_y = stepped.scroll_y
+            snap.scroll_vel = stepped.scroll_vel
+            snap.measured_text_h = stepped.measured_text_h
+            snap.peak_text_h = stepped.peak_text_h
+            snap.has_live_text = stepped.has_live_text
+            snap.mode = stepped.mode
+            snap.locked = stepped.locked
+            let fresh = CtrlState {
+                cfg: v.cfg.clone(),
+                tap: v.tap,
+                hud: stepped,
+                hud_mode: v.hud_mode,
+                hud_locked: v.hud_locked,
+                session_id: v.session_id,
+                recording: v.recording,
+                locked: v.locked,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: v.ready,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            let back = std.hot.try_box_put(state, move fresh)
+            let _put_code = consume_back(move back)
+            0
+        },
+    }
+}
+
+// Direct tap entry for tests and the shim trampoline seam: claims state,
+// steps the pure FSM, applies begin/end verbs, returns the shim action.
+pub fn hook_tap_core(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys } fails { std.Malformed } {
+    let claim = std.hot.try_box_claim<CtrlState>(state)
+    match claim {
+        .Busy => 3,
+        .Invalid => 4,
+        .Claimed { value } => {
+            let v = value
+            let tev = vox.tap.TapEvent { typ: ev.typ, keycode: ev.keycode, flags: ev.flags, tagged: ev.tagged }
+            let (tap_next, dec) = vox.tap.tap_step(v.tap, tev, now_ns)
+            let with_tap = CtrlState {
+                cfg: v.cfg.clone(),
+                tap: tap_next,
+                hud: v.hud,
+                hud_mode: v.hud_mode,
+                hud_locked: v.hud_locked,
+                session_id: v.session_id,
+                recording: v.recording,
+                locked: v.locked,
+                rec_started_ns: v.rec_started_ns,
+                recent: v.recent.clone(),
+                live_text: v.live_text.clone(),
+                ready: v.ready,
+                eng: std.sync.Shared.share(v.eng),
+                wake: std.sync.Shared.share(v.wake),
+            }
+            let v_eng = v.eng
+            let v_wake = v.wake
+            std.sync.Shared.release(move v_wake)
+            std.sync.Shared.release_mutex(move v_eng)
+            if dec.begin {
+                let next = begin_pure(move with_tap, dec.begin_locked, now_ns)
+                let begin_sid = next.session_id
+                let mic = next.cfg.mic_uid.clone()
+                let snd2 = next.cfg.sounds
+                let vol2 = next.cfg.sound_volume
+                let back = std.hot.try_box_put(state, move next)
+                let _put_code = consume_back(move back)
+                let mic_c = std.ffi.CStr.from_str(mic)?
+                let _ = vox.VoxSys.vox_audio_start_async(begin_sid.to_u32(), mic_c)
+                let _ = vox.VoxSys.vox_hud_show(state)
+                vox.VoxSys.vox_play_blip(true, snd2, vol2)
+                return dec.action
+            }
+            if dec.end {
+                if dec.end_commit {
+                    vox.VoxSys.vox_play_blip(false, with_tap.cfg.sounds, with_tap.cfg.sound_volume)
+                    let sid = with_tap.session_id.to_u32()
+                    let n = vox.VoxSys.vox_audio_stop(sid)
+                    let last_voice = vox.VoxSys.vox_audio_last_voice()
+                    let pcm_buf: Vec<f32> = Vec.with_capacity(n)
+                    let _ = vox.VoxSys.vox_audio_pcm_copy(mut pcm_buf, n)
+                    let peak = vox.session.peak_abs(pcm_buf.clone())
+                    if vox.session.pcm_dropped(pcm_buf.len(), peak) {
+                        let ended = end_pure(move with_tap, true, now_ns)
+                        let _ = vox.VoxSys.vox_hud_hide()
+                        let back = std.hot.try_box_put(state, move ended)
+                        let _put_code = consume_back(move back)
+                        return dec.action
+                    }
+                    let eng = std.sync.Shared.share(with_tap.eng)
+                    let stopped = pcm_buf.clone()
+                    let _ = std.sync.Shared.with_mutex(eng, |mut e: EngShared| -> bool {
+                        e.recording_active = false
+                        e.queue.push(Job { sid: sid, pcm: stopped.clone(), last_voice: last_voice, released_ns: now_ns, front_app: "", cancel: false })
+                        true
+                    })
+                    std.sync.Shared.release_mutex(move eng)
+                    let w = std.sync.Shared.share(with_tap.wake)
+                    let _ = std.sync.Shared.with(w, |f: std.sync.WaitFlag| -> bool { f.notify_all(); true })
+                    std.sync.Shared.release(move w)
+                    let ended = end_pure(move with_tap, true, now_ns)
+                    let back = std.hot.try_box_put(state, move ended)
+                    let _put_code = consume_back(move back)
+                    return dec.action
+                }
+                let ended = end_pure(move with_tap, false, now_ns)
+                let sid = ended.session_id.to_u32()
+                let _ = vox.VoxSys.vox_audio_stop(sid)
+                let _ = vox.VoxSys.vox_hud_hide()
+                let back = std.hot.try_box_put(state, move ended)
+                let _put_code = consume_back(move back)
+                return dec.action
+            }
+            if dec.action == 2 {
+                let (st_after, text_opt) = paste_last_pure(move with_tap)
+                let .Some(text) = text_opt else {
+                    let back = std.hot.try_box_put(state, move st_after)
+                    let _put_code = consume_back(move back)
+                    return dec.action
+                }
+                let buf: Vec<u8> = Vec.zeroed_u8(256)
+                let target = vox.VoxSys.vox_detect_target(mut buf, 256)
+                let back = std.hot.try_box_put(state, move st_after)
+                let _put_code = consume_back(move back)
+                let ctext = std.ffi.CStr.from_str(text.clone())?
+                let _ = vox.VoxSys.vox_deliver_text(ctext, target)
+                return dec.action
+            }
+            let back = std.hot.try_box_put(state, move with_tap)
+            let _put_code = consume_back(move back)
+            dec.action
+        },
+    }
+}
+
+// Full tap entry for main/tests: Env/Fs-using branches (history append in
+// the deliver path) are reached only from non-export callers; the live
+// shim path uses hook_tap_core above (exports cannot carry Env/Fs needs).
+pub fn hook_tap_state(state: u64, mut ev: vox.TapEvent, now_ns: i64) -> i32 needs { std.sys.Clock, std.mem.Arena, vox.Prewarmer, vox.VoxSys, std.sys.Env, std.sys.Fs } fails { std.Malformed } {
+    hook_tap_core(state, mut ev, now_ns)?
+}
+

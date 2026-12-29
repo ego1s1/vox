@@ -118,3 +118,53 @@ release: vox.mm Info.plist AppIcon.icns $(LIBS)
 
 clean:
 	rm -rf "$(APP)" dist
+
+# PATH `blood` (~/.blood/bin) cannot load std on this host without
+# BLOOD_STD_STORE (unbound_name: Vec); the pinned toolchain binary works
+# bare. blood-core uses the toolchain binary when present.
+BLOOD ?= $(shell if [ -x "$(HOME)/git/vox-blood/toolchain/blood-0.0.26/blood" ]; then echo "$(HOME)/git/vox-blood/toolchain/blood-0.0.26/blood"; else echo "blood"; fi)
+
+blood-core:
+	cd blood && "$(BLOOD)" check && "$(BLOOD)" test && "$(BLOOD)" lint
+# --- Blood PR2 (added targets only; vox.mm targets above are untouched) ---
+# Pinned toolchain binary. PATH `blood` shares the version but its home
+# std-store lacks the k2 slice on this host; the toolchain store is complete.
+BLOOD_TOOLCHAIN ?= $(HOME)/git/vox-blood/toolchain/blood-0.0.26/blood
+BLOOD_BIN := blood/vox-blood-bin
+BASELINE_BIN ?= $(HOME)/git/vox-blood/baseline-out/Vox.app/Contents/MacOS/vox
+
+.PHONY: blood-vendor blood-bench-check
+
+# Vendor the 5 static libs the Blood FFI manifest links (-Lvendor/lib).
+# Run `make deps` first (builds lib/*.a), then `make blood-vendor`.
+blood-vendor:
+	@mkdir -p blood/vendor/lib
+	@for f in libtranscribe libggml libggml-cpu libggml-base libggml-metal; do \
+		if [ -f "lib/$$f.a" ]; then cp "lib/$$f.a" "blood/vendor/lib/$$f.a"; \
+		elif [ -f "$(HOME)/git/vox-blood/vox/lib/$$f.a" ]; then cp "$(HOME)/git/vox-blood/vox/lib/$$f.a" "blood/vendor/lib/$$f.a"; \
+		else echo "missing lib/$$f.a (run make deps first)"; exit 1; fi; \
+	done
+	@ls -lh blood/vendor/lib/
+
+# Build + 3 smoke runs comparing rc/stderr shape vs the baseline binary on
+# the same inputs (nonexistent wav, empty wav, valid wav + missing model).
+# Requires models ABSENT for the status=3 case; with models present case 3
+# prints the gated line instead (still rc 1). Override BASELINE_BIN=... to
+# point at another baseline; DOTS_WAV=... to override the sample.
+DOTS_WAV ?= $(HOME)/git/vox-blood/vox/.deps/transcribe.cpp/samples/dots.wav
+blood-bench-check:
+	@cd blood && "$(BLOOD_TOOLCHAIN)" check && "$(BLOOD_TOOLCHAIN)" test && "$(BLOOD_TOOLCHAIN)" lint && "$(BLOOD_TOOLCHAIN)" build -o ./vox-blood-bin
+	@echo "== blood --bench /nonexistent/nope.wav =="
+	@"$(BLOOD_BIN)" --bench /nonexistent/nope.wav > /tmp/vox-s1.out 2> /tmp/vox-s1.err; echo "rc=$$? err=[`cat /tmp/vox-s1.err`]"
+	@"$(BASELINE_BIN)" --bench /nonexistent/nope.wav > /tmp/vox-b1.out 2> /tmp/vox-b1.err; echo "rc=$$? err=[`cat /tmp/vox-b1.err`]"
+	@echo "== blood --bench <empty> =="
+	@: > /tmp/vox-empty.wav
+	@"$(BLOOD_BIN)" --bench /tmp/vox-empty.wav > /tmp/vox-s2.out 2> /tmp/vox-s2.err; echo "rc=$$? err=[`cat /tmp/vox-s2.err`]"
+	@"$(BASELINE_BIN)" --bench /tmp/vox-empty.wav > /tmp/vox-b2.out 2> /tmp/vox-b2.err; echo "rc=$$? err=[`cat /tmp/vox-b2.err`]"
+	@echo "== blood --bench dots.wav (missing model -> status=3) =="
+	@"$(BLOOD_BIN)" --bench "$(DOTS_WAV)" > /tmp/vox-s3.out 2> /tmp/vox-s3.err; echo "rc=$$? err=[`cat /tmp/vox-s3.err`]"
+	@"$(BASELINE_BIN)" --bench "$(DOTS_WAV)" > /tmp/vox-b3.out 2> /tmp/vox-b3.err; echo "rc=$$? err=[`cat /tmp/vox-b3.err`]"
+	@diff /tmp/vox-s1.err /tmp/vox-b1.err && diff /tmp/vox-s2.err /tmp/vox-b2.err && \
+		sed 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9] /TS /' /tmp/vox-s3.err > /tmp/vox-s3n.err && \
+		sed 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9] /TS /' /tmp/vox-b3.err > /tmp/vox-b3n.err && \
+		diff /tmp/vox-s3n.err /tmp/vox-b3n.err && echo "blood-bench-check: PASS (stderr shapes match baseline)"

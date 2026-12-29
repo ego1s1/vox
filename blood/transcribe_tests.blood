@@ -1,0 +1,165 @@
+namespace vox.transcribe_tests
+
+// struct_size init discipline: every *_init stamps a nonzero struct_size.
+test "init stamps nonzero struct_size" {
+    provide { vox.transcribe_svc.Transcribe, std.Unsafe } {
+        let lp = vox.transcribe_svc.model_load_params()
+        assert lp.struct_size != 0
+        let sp = vox.transcribe_svc.session_params()
+        assert sp.struct_size != 0
+        let rp = vox.transcribe_svc.run_params()
+        assert rp.struct_size != 0
+        let tm = vox.transcribe_svc.timings()
+        assert tm.struct_size != 0
+        assert vox.transcribe_svc.Status.code(vox.transcribe_svc.Status.Ok) == 0
+        assert vox.transcribe_svc.Status.code(vox.transcribe_svc.Status.FileNotFound) == 3
+        assert vox.transcribe_svc.Status.code(vox.transcribe_svc.Status.BadStructSize) == 14
+    }
+}
+
+// Missing model file must yield FILE_NOT_FOUND (3) through the real binding.
+test "missing model yields status 3" {
+    provide { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.Unsafe, std.mem.Arena } {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vox-missing")?
+        defer td.close()?
+        let missing = td.join("no-such-model.gguf")?
+        let r = vox.engine.load(missing, "")?
+        match r {
+            .Err(code) => assert code == 3,
+            .Ok(e) => {
+                vox.engine.free(move e)
+                assert false
+            }
+        }
+    }
+    }
+}
+
+// Zeroed params (struct_size=0) must yield BAD_STRUCT_SIZE (14) live.
+test "zeroed params yield status 14" {
+    provide { vox.transcribe_svc.Transcribe, std.Unsafe, std.mem.Arena } {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vox-zeroed")?
+        defer td.close()?
+        let missing = td.join("model.gguf")?
+        let path = std.ffi.CStr.from_str(missing)?
+        let zp = vox.transcribe_svc.zero_model_load_params()
+        let out: Option<vox.transcribe_svc.ModelHandle> = .None
+        let st = vox.transcribe_svc.Transcribe.model_load_file(path, zp, mut out)
+        let code = vox.transcribe_svc.Status.code(st)
+        assert st == vox.transcribe_svc.Status.BadStructSize
+        assert code == 14
+    }
+    }
+}
+
+fn riff_bytes(fmt_tag: u64, ch: u64, sr: u64, bits: u64, payload: Vec<u8>) -> Vec<u8> {
+    let d: Vec<u8> = Vec.with_capacity(44 + payload.len())
+    d.push_bytes(std.bytes.of_str("RIFF"))
+    d.push_u32_le((36 + payload.len()).to_u32())
+    d.push_bytes(std.bytes.of_str("WAVE"))
+    d.push_bytes(std.bytes.of_str("fmt "))
+    d.push_u32_le(16)
+    d.push_u16_le(fmt_tag.to_u16())
+    d.push_u16_le(ch.to_u16())
+    d.push_u32_le(sr.to_u32())
+    d.push_u32_le((sr * ch * bits / 8).to_u32())
+    d.push_u16_le((ch * bits / 8).to_u16())
+    d.push_u16_le(bits.to_u16())
+    d.push_bytes(std.bytes.of_str("data"))
+    d.push_u32_le(payload.len().to_u32())
+    d.push_bytes(payload)
+    d
+}
+
+fn wav_ok(r: Result<Vec<f32>, vox.wav.WavError>) -> Vec<f32> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => [],
+    }
+}
+
+fn wav_is_err(r: Result<Vec<f32>, vox.wav.WavError>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "wav rejects empty and tiny" {
+    assert wav_is_err(vox.wav.parse_wav([]))
+    assert wav_is_err(vox.wav.parse_wav([82u8, 73u8, 70u8, 70u8]))
+}
+
+test "wav 16-bit mono averages and scales" {
+    // samples: 16384, -16384 -> 0.5, -0.5
+    let payload: Vec<u8> = Vec.new()
+    payload.push_bytes([0, 64])
+    payload.push_bytes([0, 192])
+    let v = wav_ok(vox.wav.parse_wav(riff_bytes(1, 1, 16000, 16, payload)))
+    assert v.len() == 2
+    assert v[0] == 0.5f32
+    assert v[1] == -0.5f32
+}
+
+test "wav stereo channel-mean" {
+    // frame: L=16384 R=0 -> 0.25
+    let payload: Vec<u8> = Vec.new()
+    payload.push_bytes([0, 64])
+    payload.push_bytes([0, 0])
+    let v = wav_ok(vox.wav.parse_wav(riff_bytes(1, 2, 16000, 16, payload)))
+    assert v.len() == 1
+    assert v[0] == 0.25f32
+}
+
+test "wav 8-bit yields zeros like baseline" {
+    let payload: Vec<u8> = [128, 128, 128, 128]
+    let v = wav_ok(vox.wav.parse_wav(riff_bytes(1, 1, 16000, 8, payload)))
+    assert v.len() == 4
+    assert v[0] == 0.0f32 && v[1] == 0.0f32 && v[2] == 0.0f32 && v[3] == 0.0f32
+}
+
+test "wav float32 fmt3 passthrough" {
+    let payload: Vec<u8> = Vec.new()
+    payload.push_u32_le(std.f32.to_bits(0.25f32))
+    let v = wav_ok(vox.wav.parse_wav(riff_bytes(3, 1, 16000, 32, payload)))
+    assert v.len() == 1
+    assert v[0] == 0.25f32
+}
+
+test "wav odd chunk padding skipped" {
+    // LIST chunk of odd size 3 (+1 pad) before data; must still find data.
+    let d: Vec<u8> = Vec.with_capacity(64)
+    d.push_bytes(std.bytes.of_str("RIFF"))
+    d.push_u32_le(60)
+    d.push_bytes(std.bytes.of_str("WAVE"))
+    d.push_bytes(std.bytes.of_str("fmt "))
+    d.push_u32_le(16)
+    d.push_u16_le(1)
+    d.push_u16_le(1)
+    d.push_u32_le(16000)
+    d.push_u32_le(32000)
+    d.push_u16_le(2)
+    d.push_u16_le(16)
+    d.push_bytes(std.bytes.of_str("LIST"))
+    d.push_u32_le(3)
+    d.push_bytes([65, 66, 67, 0])
+    d.push_bytes(std.bytes.of_str("data"))
+    d.push_u32_le(2)
+    d.push_bytes([0, 64])
+    let v = wav_ok(vox.wav.parse_wav(d))
+    assert v.len() == 1
+    assert v[0] == 0.5f32
+}
+
+test "vlog prefix format" {
+    assert vox.vlog_prefix(3, 7, 4, 48) == "03:07:04.048 vox: "
+    assert vox.bench_error_line(23, 59, 58, 999, "/m.gguf", 3) == "23:59:58.999 vox: failed to load model /m.gguf (status=3)\n"
+}
+
+test "trim_ws strips both ends" {
+    assert vox.engine.trim_ws("  hi there \n") == "hi there"
+    assert vox.engine.trim_ws("") == ""
+    assert vox.engine.trim_ws(" \t\r\n") == ""
+}

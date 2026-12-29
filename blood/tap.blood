@@ -1,0 +1,169 @@
+namespace vox.tap
+
+// Pure Fn-tap policy ported from vox.mm event_tap_cb (2006-2098).
+// Roll: tap_step(st, ev, now_ns) -> (next_state, action).
+// Actions consume the shim return contract (vox_shim.h):
+//   0 = pass through, 1 = swallow (NULL), 2 = swallow + paste-last hook.
+// The shim additionally handles tap-disabled re-enable before calling and
+// forwards every event with tagged=1 for synthetics; this fn ignores
+// tagged events itself (vox.mm:2021 returns the event unchanged).
+//
+// Times are caller-supplied monotonic ns (steady_clock upstream). Held
+// durations compare in ms with upstream truncating casts:
+//   double-tap lock window  <350 ms (2071)
+//   short-tap cancel        <160 ms (2080)
+//   chord cancel            <300 ms (2047, 2092)
+
+pub const KEY_DOWN: u32 = 10
+pub const FLAGS_CHANGED: u32 = 12
+pub const KEY_FN_LEFT: i64 = 63
+pub const KEY_FN_RIGHT: i64 = 179
+pub const KEY_V: i64 = 9
+pub const KEY_ESC: i64 = 53
+
+pub const FLAG_SHIFT: u64 = 131072
+pub const FLAG_CONTROL: u64 = 262144
+pub const FLAG_ALTERNATE: u64 = 524288
+pub const FLAG_COMMAND: u64 = 1048576
+pub const FLAG_SECONDARY_FN: u64 = 8388608
+
+@derive(Copy)
+pub struct TapState {
+    pub fn_down: bool
+    pub recording: bool
+    pub locked: bool
+    pub has_last_tap: bool
+    pub last_tap_up_ns: i64
+    pub rec_started_ns: i64
+    pub double_tap_lock: bool
+}
+
+pub fn fresh(double_tap_lock: bool) -> TapState {
+    TapState { fn_down: false, recording: false, locked: false, has_last_tap: false, last_tap_up_ns: 0, rec_started_ns: 0, double_tap_lock: double_tap_lock }
+}
+
+@derive(Copy)
+pub struct TapEvent {
+    pub typ: u32
+    pub keycode: i64
+    pub flags: u64
+    pub tagged: u8
+}
+
+// Action codes: shim return values, plus session verbs the controller
+// consumes beside the swallow decision (begin/end are also observable in
+// tests so ordering and reasons stay pinned without a live tap).
+pub const ACT_PASS: i32 = 0
+pub const ACT_SWALLOW: i32 = 1
+pub const ACT_PASTE_LAST: i32 = 2
+
+pub struct TapDecision {
+    pub action: i32
+    pub begin: bool
+    pub begin_locked: bool
+    pub end: bool
+    pub end_commit: bool
+    pub reason: str
+}
+
+pub fn pass() -> TapDecision {
+    TapDecision { action: 0, begin: false, begin_locked: false, end: false, end_commit: false, reason: "" }
+}
+
+pub fn swallow() -> TapDecision {
+    TapDecision { action: 1, begin: false, begin_locked: false, end: false, end_commit: false, reason: "" }
+}
+
+pub fn paste_last() -> TapDecision {
+    TapDecision { action: 2, begin: false, begin_locked: false, end: false, end_commit: false, reason: "" }
+}
+
+pub fn begin_decision(locked: bool) -> TapDecision {
+    TapDecision { action: 0, begin: true, begin_locked: locked, end: false, end_commit: false, reason: "" }
+}
+
+pub fn end_decision(commit: bool, reason: str, action: i32) -> TapDecision {
+    TapDecision { action: action, begin: false, begin_locked: false, end: true, end_commit: commit, reason: reason.clone() }
+}
+
+pub fn held_ms(rec_started_ns: i64, now_ns: i64) -> i64 {
+    (now_ns - rec_started_ns) / 1000000
+}
+
+pub fn since_ms(last_ns: i64, now_ns: i64) -> i64 {
+    (now_ns - last_ns) / 1000000
+}
+
+pub fn other_mod(flags: u64) -> bool {
+    (flags & (FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE | FLAG_SHIFT)) != 0
+}
+
+pub fn is_fn_key(kc: i64) -> bool {
+    kc == KEY_FN_LEFT || kc == KEY_FN_RIGHT
+}
+
+// One tap-callback step (vox.mm:2029-2096). State is returned by value;
+// the caller owns persistence. Begin/end verbs mirror the synchronous
+// beginSessionLocked/endSessionCommit calls in the callback.
+pub fn tap_step(st: TapState, ev: TapEvent, now_ns: i64) -> (TapState, TapDecision) {
+    let cur = st
+    if ev.tagged == 1u8 {
+        return (cur, pass())
+    }
+    if ev.typ == KEY_DOWN {
+        if ev.keycode == KEY_V && (ev.flags & FLAG_ALTERNATE) != 0 && (ev.flags & FLAG_SHIFT) != 0 && (ev.flags & (FLAG_COMMAND | FLAG_CONTROL)) == 0 {
+            return (cur, paste_last())
+        }
+        if ev.keycode == KEY_ESC && cur.recording {
+            let next = TapState { fn_down: cur.fn_down, recording: false, locked: false, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+            return (next, end_decision(false, "esc", 1))
+        }
+        if cur.recording && !cur.locked {
+            let held = held_ms(cur.rec_started_ns, now_ns)
+            if held < 300 {
+                let next = TapState { fn_down: cur.fn_down, recording: false, locked: false, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+                return (next, end_decision(false, "fn_chord_key", 0))
+            }
+        }
+        return (cur, pass())
+    }
+    if ev.typ == FLAGS_CHANGED {
+        let fn_now = (ev.flags & FLAG_SECONDARY_FN) != 0
+        let om = other_mod(ev.flags)
+        if is_fn_key(ev.keycode) && fn_now && !cur.fn_down {
+            let base = TapState { fn_down: true, recording: cur.recording, locked: cur.locked, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+            if om {
+                return (base, pass())
+            }
+            if cur.recording && cur.locked {
+                let next = TapState { fn_down: true, recording: false, locked: false, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+                return (next, end_decision(true, "unlock_tap", 0))
+            }
+            let dbl = cur.double_tap_lock && cur.has_last_tap && since_ms(cur.last_tap_up_ns, now_ns) < 350
+            let started = TapState { fn_down: true, recording: true, locked: dbl, has_last_tap: false, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: now_ns, double_tap_lock: cur.double_tap_lock }
+            return (started, begin_decision(dbl))
+        }
+        if !fn_now && (cur.fn_down || (cur.recording && !cur.locked)) {
+            let cleared = TapState { fn_down: false, recording: cur.recording, locked: cur.locked, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+            if cur.recording && !cur.locked {
+                let held = held_ms(cur.rec_started_ns, now_ns)
+                if held < 160 && cur.double_tap_lock {
+                    let next = TapState { fn_down: false, recording: false, locked: false, has_last_tap: true, last_tap_up_ns: now_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+                    return (next, end_decision(false, "short_tap", 0))
+                }
+                let next = TapState { fn_down: false, recording: false, locked: false, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+                return (next, end_decision(true, "fn_up", 0))
+            }
+            return (cleared, pass())
+        }
+        if fn_now && om && cur.recording && !cur.locked {
+            let held = held_ms(cur.rec_started_ns, now_ns)
+            if held < 300 {
+                let next = TapState { fn_down: cur.fn_down, recording: false, locked: false, has_last_tap: cur.has_last_tap, last_tap_up_ns: cur.last_tap_up_ns, rec_started_ns: cur.rec_started_ns, double_tap_lock: cur.double_tap_lock }
+                return (next, end_decision(false, "fn_chord_mod", 0))
+            }
+        }
+        return (cur, pass())
+    }
+    (cur, pass())
+}

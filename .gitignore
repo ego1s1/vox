@@ -4,3 +4,7 @@ lib/*.a
 build/
 .deps/
 dist/
+.blood-store/
+# Blood: vendored libs are tracked (make blood-vendor); store/binary are not.
+blood/.blood/
+blood/vox-blood-bin

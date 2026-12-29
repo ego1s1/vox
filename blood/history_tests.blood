@@ -1,0 +1,82 @@
+namespace vox.history_tests
+
+test "json escape table" {
+    assert vox.history.json_escape("") == ""
+    assert vox.history.json_escape("plain") == "plain"
+    assert vox.history.json_escape("say \"hi\"") == "say \\\"hi\\\""
+    assert vox.history.json_escape("a\\b") == "a\\\\b"
+    assert vox.history.json_escape("a\nb") == "a\\nb"
+    assert vox.history.json_escape("a\rb") == "a\\rb"
+    assert vox.history.json_escape("a\tb") == "a\\tb"
+    let bs1 = std.bytes.Bytes.new()
+    bs1.push_str("a")
+    bs1.push_byte(8u8)
+    bs1.push_str("b")
+    assert vox.history.json_escape(bs1.to_str()?) == "a\\bb"
+    let bs2 = std.bytes.Bytes.new()
+    bs2.push_str("a")
+    bs2.push_byte(12u8)
+    bs2.push_str("b")
+    assert vox.history.json_escape(bs2.to_str()?) == "a\\fb"
+    assert vox.history.json_escape("x\x01y") == "x\\u0001y"
+    assert vox.history.json_escape("x\x1fy") == "x\\u001fy"
+    assert vox.history.json_escape("x\x00y") == "x\\u0000y"
+    assert vox.history.json_escape("del\x7f") == "del\x7f"
+}
+
+test "history line key order exact" {
+    let line = vox.history.history_line(1700000000000i64, "Code", "Hello \"x\"", "hello", 10i64, 20i64, 30i64)
+    assert line == "{\"ts\":1700000000000,\"app\":\"Code\",\"raw\":\"Hello \\\"x\\\"\",\"text\":\"hello\",\"audio_ms\":10,\"infer_ms\":20,\"total_ms\":30}\n"
+}
+
+test "load recent newest first trim and junk skipped" {
+    let content = "{\"text\":\"first entry\"}\nnot json\n{\"text\":\"  second entry  \"}\n{\"other\":1}\n{\"text\":\"   \"}\n\n{\"text\":\"third\"}\n"
+    let all = vox.history.load_recent_from_text(content.clone(), 10u64)
+    assert all.len() == 3u64
+    assert all.get_cloned(0) == .Some("third")
+    assert all.get_cloned(1) == .Some("second entry")
+    assert all.get_cloned(2) == .Some("first entry")
+    let two = vox.history.load_recent_from_text(content.clone(), 2u64)
+    assert two.len() == 2u64
+    assert two.get_cloned(0) == .Some("third")
+    assert two.get_cloned(1) == .Some("second entry")
+    let one = vox.history.load_recent_from_text(content.clone(), 1u64)
+    assert one.len() == 1u64
+    assert one.get_cloned(0) == .Some("third")
+    let zero = vox.history.load_recent_from_text(content.clone(), 0u64)
+    assert zero.len() == 0u64
+}
+
+test "history round trip via MemFs" {
+    provide { std.sys.MemFs } {
+        let _r = try std.sys.Fs.create_dir_mode("/hist", 448u32)
+        assert _r.is_ok()
+        assert vox.history.append_history_at("/hist", "/hist/h.ndjson", "App", "Raw", "final text", 5i64, 6i64, 11i64, 123i64)
+        assert vox.history.append_history_at("/hist", "/hist/h.ndjson", "App", "Raw2", "second", 1i64, 2i64, 3i64, 124i64)
+        let got = vox.history.load_recent_history_at("/hist/h.ndjson", 10u64)
+        assert got.len() == 2u64
+        assert got.get_cloned(0) == .Some("second")
+        assert got.get_cloned(1) == .Some("final text")
+        let raw = std.sys.Fs.read_text("/hist/h.ndjson")?
+        assert raw.contains("\"ts\":123")
+        assert raw.contains("\"audio_ms\":5")
+    }
+}
+
+test "history append creates file with 0600 on real fs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("voxhist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "modecheck"
+        let sub = dir.join(base)?
+        let hist = dir.join("modecheck/h.ndjson")?
+        assert vox.history.append_history_at(sub.clone(), hist.clone(), "App", "raw", "hello", 1i64, 2i64, 3i64, 999i64)
+        let st = std.sys.Fs.stat(hist.clone())?
+        assert (st.mode & 511u16) == 384u16
+        let dst = std.sys.Fs.stat(sub.clone())?
+        assert (dst.mode & 511u16) == 448u16
+        let got = vox.history.load_recent_history_at(hist.clone(), 10u64)
+        assert got.len() == 1u64
+        assert got.get_cloned(0) == .Some("hello")
+    }
+}

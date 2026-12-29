@@ -1,0 +1,16 @@
+Package {
+    name: "vox"
+    version: "0.1.0"
+    entry: "vox.main"
+    ffi: Ffi {
+        symbols: ["transcribe_*", "setenv", "vox_*"]
+        macos: Link {
+            c_sources: ["shim/vox_shim.mm"]
+            include_dirs: ["shim", "include"]
+            c_flags: ["-fobjc-arc", "-std=c++17"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-base", "ggml-metal", "c++"]
+            ld_flags: ["-Lvendor/lib"]
+            frameworks: ["Accelerate", "AppKit", "AudioToolbox", "AVFoundation", "CoreAudio", "CoreGraphics", "CoreML", "CoreText", "Foundation", "Metal", "MetalKit", "QuartzCore"]
+        }
+    }
+}

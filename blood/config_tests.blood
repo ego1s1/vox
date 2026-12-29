@@ -1,0 +1,164 @@
+namespace vox.config_tests
+
+test "expand tilde basics" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert vox.config.expand_tilde("~") == "/home/u"
+        assert vox.config.expand_tilde("~/x") == "/home/u/x"
+        assert vox.config.expand_tilde("~user") == "/home/uuser"
+        assert vox.config.expand_tilde("/abs/path") == "/abs/path"
+        assert vox.config.expand_tilde("") == ""
+        assert vox.config.expand_tilde("rel") == "rel"
+    }
+}
+
+test "expand tilde no HOME like upstream" {
+    provide { std.sys.Env.Test } {
+        assert vox.config.expand_tilde("~/x") == "~/x"
+        assert vox.config.expand_tilde("~") == "~"
+    }
+}
+
+test "config paths tilde only" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdgdata")
+        assert vox.config.config_file_path() == "/home/u/.config/vox/config.json"
+        assert vox.config.history_file_path() == "/home/u/.local/share/vox/history.ndjson"
+    }
+}
+
+test "defaults match upstream" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.defaults()
+        assert c.model_path == "/home/u/.local/share/vox/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+        assert c.ane_dir == "/home/u/.local/share/vox/models/parakeet-unified-en-0.6b.ane"
+        assert c.mic_uid == "BuiltInMicrophoneDevice"
+        assert c.minimal_punctuation == true
+        assert c.lowercase == true
+        assert c.clean_fillers == true
+        assert c.sounds == true
+        assert c.sound_volume == 0.35f32
+        assert c.double_tap_lock == true
+        assert c.live_transcript == true
+        assert c.show_menu_bar == false
+        assert c.vocabulary.len() == 0u64
+        assert c.replacements.len() == 0u64
+    }
+}
+
+test "load missing file gives defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config()
+        assert c.mic_uid == "BuiltInMicrophoneDevice"
+        assert c.sound_volume == 0.35f32
+        assert c.show_menu_bar == false
+    }
+}
+
+test "load invalid and non-dict give defaults" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let a = vox.config.load_config_from("not json")
+        assert a.mic_uid == "BuiltInMicrophoneDevice"
+        let b = vox.config.load_config_from("[1,2]")
+        assert b.model_path.contains("parakeet")
+        let d = vox.config.load_config_from("{}")
+        assert d.mic_uid == "BuiltInMicrophoneDevice"
+        assert d.minimal_punctuation == true
+        let e = vox.config.load_config_from("\"hello\"")
+        assert e.mic_uid == "BuiltInMicrophoneDevice"
+    }
+}
+
+test "load partial overrides only named fields" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config_from("{\"model\": \"~/m.gguf\", \"lowercase\": false, \"sound_volume\": 0.5, \"show_menu_bar\": true}")
+        assert c.model_path == "/home/u/m.gguf"
+        assert c.lowercase == false
+        assert c.sound_volume == 0.5f32
+        assert c.show_menu_bar == true
+        assert c.mic_uid == "BuiltInMicrophoneDevice"
+        assert c.sounds == true
+    }
+}
+
+test "load wrong types ignored" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config_from("{\"model\": 3, \"lowercase\": \"yes\", \"sound_volume\": \"loud\"}")
+        assert c.model_path.contains("parakeet")
+        assert c.lowercase == true
+        assert c.sound_volume == 0.35f32
+    }
+}
+
+test "load vocabulary trims and drops empties and non-strings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config_from("{\"vocabulary\": [\" CLI \", \"\", \"  \", 3, \"LLM\"]}")
+        assert c.vocabulary.len() == 2u64
+        assert c.vocabulary.get_cloned(0) == .Some("CLI")
+        assert c.vocabulary.get_cloned(1) == .Some("LLM")
+    }
+}
+
+test "load replacements trims drops empty keys and non-string values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config_from("{\"replacements\": {\" a \": \" b \", \"\": \"x\", \"k\": 1, \"  \": \"y\"}}")
+        assert c.replacements.len() == 1u64
+        assert c.replacements.get_cloned(0) == .Some(("a", "b"))
+    }
+}
+
+test "load vocabulary non-array ignored" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let c = vox.config.load_config_from("{\"vocabulary\": \"CLI\"}")
+        assert c.vocabulary.len() == 0u64
+    }
+}
+
+test "save toggles merges unknown keys sorted pretty" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let _r = try std.sys.Fs.make_dir_all("/home/u/.config/vox")
+        assert _r.is_ok()
+        std.sys.Fs.write("/home/u/.config/vox/config.json", std.bytes.of_str("{\"model\": \"~/m.gguf\", \"custom\": 42, \"lowercase\": true}"))?
+        let cfg = vox.config.Config {
+            model_path: "/home/u/m.gguf",
+            ane_dir: "/home/u/.local/share/vox/models/parakeet-unified-en-0.6b.ane",
+            mic_uid: "BuiltInMicrophoneDevice",
+            minimal_punctuation: false,
+            lowercase: false,
+            clean_fillers: true,
+            sounds: false,
+            sound_volume: 0.35,
+            double_tap_lock: true,
+            live_transcript: false,
+            show_menu_bar: false,
+            vocabulary: [],
+            replacements: [],
+        }
+        vox.config.save_config_toggles(cfg)
+        let text = std.sys.Fs.read_text("/home/u/.config/vox/config.json")?
+        assert text.contains("\"custom\": 42")
+        assert text.contains("\"model\": \"~/m.gguf\"")
+        assert text.contains("\"lowercase\": false")
+        assert text.contains("\"minimal_punctuation\": false")
+        assert text.contains("\"sounds\": false")
+        assert text.contains("\"live_transcript\": false")
+        assert text.contains("\"clean_fillers\": true")
+        let ia = text.find("\"clean_fillers\"")?
+        let ib = text.find("\"custom\"")?
+        assert ia < ib
+        let reloaded = vox.config.load_config()
+        assert reloaded.lowercase == false
+        assert reloaded.model_path == "/home/u/m.gguf"
+    }
+}

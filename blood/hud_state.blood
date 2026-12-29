@@ -1,0 +1,399 @@
+namespace vox.hud_state
+
+// Pure HUD spring physics ported from vox.mm VoxHudView init/begin/tick
+// (1485-1703). step() below is tickWithBands verbatim with constants;
+// begin_* are the beginEnterLocked/beginCopied/beginClose resets.
+// Measurement (_measuredTextH from CTFramesetter, 1584-1609) stays
+// shim-side: the shim measures live text and hands heights in via
+// set_measured(); Blood only integrates springs and scroll.
+
+pub const MODE_HIDDEN: u32 = 0
+pub const MODE_RECORDING: u32 = 1
+pub const MODE_PROCESSING: u32 = 2
+pub const MODE_COPIED: u32 = 3
+pub const MODE_CLOSING: u32 = 4
+
+pub const PANEL_W: f32 = 600.0
+pub const PANEL_H: f32 = 280.0
+pub const PILL_BOTTOM_Y: f32 = 18.0
+pub const COMPACT_PILL_W: f32 = 116.0
+pub const COMPACT_PILL_H: f32 = 34.0
+pub const LIVE_PILL_W: f32 = 540.0
+pub const TEXT_PAD_X: f32 = 22.0
+pub const TEXT_PAD_TOP: f32 = 16.0
+pub const TEXT_PAD_BOT: f32 = 12.0
+pub const FOOTER_WAVE_H: f32 = 34.0
+pub const MAX_TEXT_VP_H: f32 = 152.0
+
+@derive(Copy)
+pub struct HudState {
+    pub bar_pos: [f32; 9]
+    pub bar_vel: [f32; 9]
+    pub scale: f32
+    pub scale_vel: f32
+    pub opacity: f32
+    pub rim_flash: f32
+    pub aura: f32
+    pub phase: f32
+    pub check_prog: f32
+    pub pill_w: f32
+    pub pill_w_vel: f32
+    pub pill_h: f32
+    pub pill_h_vel: f32
+    pub text_alpha: f32
+    pub text_pulse: f32
+    pub scroll_y: f32
+    pub scroll_vel: f32
+    pub measured_text_h: f32
+    pub peak_text_h: f32
+    pub has_live_text: bool
+    pub mode: u32
+    pub locked: bool
+}
+
+pub fn fresh() -> HudState {
+    HudState {
+        bar_pos: [0.14; 9],
+        bar_vel: [0.0; 9],
+        scale: 0.72,
+        scale_vel: 0.0,
+        opacity: 0.0,
+        rim_flash: 0.0,
+        aura: 0.0,
+        phase: 0.0,
+        check_prog: 0.0,
+        pill_w: 116.0,
+        pill_w_vel: 0.0,
+        pill_h: 34.0,
+        pill_h_vel: 0.0,
+        text_alpha: 0.0,
+        text_pulse: 0.0,
+        scroll_y: 0.0,
+        scroll_vel: 0.0,
+        measured_text_h: 0.0,
+        peak_text_h: 0.0,
+        has_live_text: false,
+        mode: 0,
+        locked: false,
+    }
+}
+
+pub fn clamp_f(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn exp_lerp(cur: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let a = 1.0 - std.f32.exp(-rate * dt)
+    cur + (target - cur) * a
+}
+
+pub fn envelope(i: u64) -> f32 {
+    let table: [f32; 9] = [0.36, 0.58, 0.80, 0.94, 1.00, 0.94, 0.80, 0.58, 0.36]
+    table[i]
+}
+
+// beginEnterLocked (vox.mm:1536-1563).
+pub fn begin_enter(h: HudState, locked: bool) -> HudState {
+    let cur = h
+    let pop = cur.mode == MODE_HIDDEN || cur.mode == MODE_CLOSING || cur.mode == MODE_COPIED
+    let next = HudState {
+        bar_pos: cur.bar_pos,
+        bar_vel: cur.bar_vel,
+        scale: if pop { 0.76 } else { cur.scale },
+        scale_vel: if pop { 4.0 } else { cur.scale_vel },
+        opacity: if pop { 0.0 } else { cur.opacity },
+        rim_flash: if pop { 1.0 } else { 0.75 },
+        aura: cur.aura,
+        phase: cur.phase,
+        check_prog: 0.0,
+        pill_w: COMPACT_PILL_W,
+        pill_w_vel: 0.0,
+        pill_h: COMPACT_PILL_H,
+        pill_h_vel: 0.0,
+        text_alpha: 0.0,
+        text_pulse: cur.text_pulse,
+        scroll_y: 0.0,
+        scroll_vel: 0.0,
+        measured_text_h: 0.0,
+        peak_text_h: 0.0,
+        has_live_text: false,
+        mode: MODE_RECORDING,
+        locked: locked,
+    }
+    if pop {
+        let bars: [f32; 9] = [0.12; 9]
+        let vels: [f32; 9] = [0.0; 9]
+        loop (i: u64 = 0) {
+            if i >= 9u64 { break }
+            bars[i] = 0.12
+            vels[i] = 1.8 + 0.5 * std.f32.sin(i.to_f32() * 0.9)
+            continue(i + 1u64)
+        }
+        let with_bars = HudState {
+            bar_pos: bars,
+            bar_vel: vels,
+            scale: next.scale,
+            scale_vel: next.scale_vel,
+            opacity: next.opacity,
+            rim_flash: next.rim_flash,
+            aura: next.aura,
+            phase: next.phase,
+            check_prog: next.check_prog,
+            pill_w: next.pill_w,
+            pill_w_vel: next.pill_w_vel,
+            pill_h: next.pill_h,
+            pill_h_vel: next.pill_h_vel,
+            text_alpha: next.text_alpha,
+            text_pulse: next.text_pulse,
+            scroll_y: next.scroll_y,
+            scroll_vel: next.scroll_vel,
+            measured_text_h: next.measured_text_h,
+            peak_text_h: next.peak_text_h,
+            has_live_text: next.has_live_text,
+            mode: next.mode,
+            locked: next.locked,
+        }
+        return with_bars
+    }
+    next
+}
+
+// beginCopied (vox.mm:1565-1576).
+pub fn begin_copied(h: HudState) -> HudState {
+    let cur = h
+    HudState {
+        bar_pos: cur.bar_pos,
+        bar_vel: cur.bar_vel,
+        scale: cur.scale,
+        scale_vel: cur.scale_vel + 2.2,
+        opacity: cur.opacity,
+        rim_flash: 1.0,
+        aura: cur.aura,
+        phase: cur.phase,
+        check_prog: 0.0,
+        pill_w: cur.pill_w,
+        pill_w_vel: cur.pill_w_vel,
+        pill_h: cur.pill_h,
+        pill_h_vel: cur.pill_h_vel,
+        text_alpha: 0.0,
+        text_pulse: cur.text_pulse,
+        scroll_y: 0.0,
+        scroll_vel: 0.0,
+        measured_text_h: 0.0,
+        peak_text_h: 0.0,
+        has_live_text: false,
+        mode: MODE_COPIED,
+        locked: cur.locked,
+    }
+}
+
+// beginClose (vox.mm:1578-1582).
+pub fn begin_close(h: HudState) -> HudState {
+    let cur = h
+    if cur.mode == MODE_HIDDEN {
+        return cur
+    }
+    HudState {
+        bar_pos: cur.bar_pos,
+        bar_vel: cur.bar_vel,
+        scale: cur.scale,
+        scale_vel: cur.scale_vel,
+        opacity: cur.opacity,
+        rim_flash: cur.rim_flash,
+        aura: cur.aura,
+        phase: cur.phase,
+        check_prog: cur.check_prog,
+        pill_w: cur.pill_w,
+        pill_w_vel: cur.pill_w_vel,
+        pill_h: cur.pill_h,
+        pill_h_vel: cur.pill_h_vel,
+        text_alpha: cur.text_alpha,
+        text_pulse: cur.text_pulse,
+        scroll_y: cur.scroll_y,
+        scroll_vel: cur.scroll_vel,
+        measured_text_h: cur.measured_text_h,
+        peak_text_h: cur.peak_text_h,
+        has_live_text: cur.has_live_text,
+        mode: MODE_CLOSING,
+        locked: cur.locked,
+    }
+}
+
+// setLiveText measurement hand-off (vox.mm:1584-1609 minus CT measure):
+// heights come from the shim's CTFramesetterSuggestFrameSize pass.
+pub fn set_measured(h: HudState, has_text: bool, measured_h: f32) -> HudState {
+    let cur = h
+    if has_text {
+        let peak = if measured_h > cur.peak_text_h { measured_h } else { cur.peak_text_h }
+        HudState {
+            bar_pos: cur.bar_pos,
+            bar_vel: cur.bar_vel,
+            scale: cur.scale,
+            scale_vel: cur.scale_vel,
+            opacity: cur.opacity,
+            rim_flash: cur.rim_flash,
+            aura: cur.aura,
+            phase: cur.phase,
+            check_prog: cur.check_prog,
+            pill_w: cur.pill_w,
+            pill_w_vel: cur.pill_w_vel,
+            pill_h: cur.pill_h,
+            pill_h_vel: cur.pill_h_vel,
+            text_alpha: cur.text_alpha,
+            text_pulse: 1.0,
+            scroll_y: cur.scroll_y,
+            scroll_vel: cur.scroll_vel,
+            measured_text_h: measured_h,
+            peak_text_h: peak,
+            has_live_text: true,
+            mode: cur.mode,
+            locked: cur.locked,
+        }
+    } else {
+        HudState {
+            bar_pos: cur.bar_pos,
+            bar_vel: cur.bar_vel,
+            scale: cur.scale,
+            scale_vel: cur.scale_vel,
+            opacity: cur.opacity,
+            rim_flash: cur.rim_flash,
+            aura: cur.aura,
+            phase: cur.phase,
+            check_prog: cur.check_prog,
+            pill_w: cur.pill_w,
+            pill_w_vel: cur.pill_w_vel,
+            pill_h: cur.pill_h,
+            pill_h_vel: cur.pill_h_vel,
+            text_alpha: cur.text_alpha,
+            text_pulse: cur.text_pulse,
+            scroll_y: cur.scroll_y,
+            scroll_vel: cur.scroll_vel,
+            measured_text_h: 0.0,
+            peak_text_h: 0.0,
+            has_live_text: false,
+            mode: cur.mode,
+            locked: cur.locked,
+        }
+    }
+}
+
+// tickWithBands (vox.mm:1611-1703). Returns (next, alive).
+pub fn step(h: HudState, bands: [f32; 9], level: f32, mode: u32, locked: bool, dt_in: f32) -> (HudState, bool) {
+    let cur = h
+    let dt = clamp_f(dt_in, 1.0 / 240.0, 1.0 / 30.0)
+    let phase = cur.phase + (if mode == MODE_PROCESSING { 21.6 } else { 9.0 }) * dt
+    let has_live = cur.has_live_text && mode != MODE_COPIED
+
+    let target_w0 = COMPACT_PILL_W
+    let target_h0 = COMPACT_PILL_H
+    let vis_text_h = if has_live { min_f(cur.peak_text_h, MAX_TEXT_VP_H) } else { 0.0 }
+    let target_w = if has_live { LIVE_PILL_W } else { target_w0 }
+    let target_h = if has_live { FOOTER_WAVE_H + TEXT_PAD_BOT + vis_text_h + TEXT_PAD_TOP } else { target_h0 }
+
+    let pill_w_vel = cur.pill_w_vel
+    let acc_w = (target_w - cur.pill_w) * 324.0 - pill_w_vel * 36.0
+    pill_w_vel = pill_w_vel + acc_w * dt
+    let pill_w = clamp_f(cur.pill_w + pill_w_vel * dt, COMPACT_PILL_W, LIVE_PILL_W)
+
+    let pill_h_vel = cur.pill_h_vel
+    let acc_h = (target_h - cur.pill_h) * 324.0 - pill_h_vel * 36.0
+    pill_h_vel = pill_h_vel + acc_h * dt
+    let pill_h = clamp_f(cur.pill_h + pill_h_vel * dt, COMPACT_PILL_H, FOOTER_WAVE_H + TEXT_PAD_BOT + MAX_TEXT_VP_H + TEXT_PAD_TOP)
+
+    let target_scrl = if has_live { max_f(0.0, cur.measured_text_h - MAX_TEXT_VP_H) } else { 0.0 }
+    let scroll_vel = cur.scroll_vel
+    let acc_s = (target_scrl - cur.scroll_y) * 256.0 - scroll_vel * 32.0
+    scroll_vel = scroll_vel + acc_s * dt
+    let scroll_y = max_f(0.0, cur.scroll_y + scroll_vel * dt)
+
+    let target_scale = if mode == MODE_CLOSING { 0.90 } else { 1.0 }
+    let stiff = if mode == MODE_CLOSING { 280.0 } else { 360.0 }
+    let damp = if mode == MODE_CLOSING { 30.0 } else { 38.0 }
+    let scale_vel = cur.scale_vel
+    let acc = (target_scale - cur.scale) * stiff - scale_vel * damp
+    scale_vel = scale_vel + acc * dt
+    let scale = clamp_f(cur.scale + scale_vel * dt, 0.55, 1.05)
+    if mode != MODE_CLOSING && abs_f(scale - 1.0) < 0.001 && abs_f(scale_vel) < 0.01 {
+        scale = 1.0
+        scale_vel = 0.0
+    }
+
+    let target_alpha = if mode == MODE_CLOSING { 0.0 } else { 1.0 }
+    let opacity = exp_lerp(cur.opacity, target_alpha, if mode == MODE_CLOSING { 20.0 } else { 25.0 }, dt)
+    let rim_flash = cur.rim_flash * std.f32.exp(-7.6 * dt)
+    let text_pulse = cur.text_pulse * std.f32.exp(-9.0 * dt)
+    let text_alpha = exp_lerp(cur.text_alpha, if has_live { 1.0 } else { 0.0 }, 18.0, dt)
+    let target_aura = if mode == MODE_RECORDING { level } else if mode == MODE_PROCESSING { 0.55 } else { 0.35 }
+    let aura = exp_lerp(cur.aura, target_aura, 15.0, dt)
+
+    let check_prog = if mode == MODE_COPIED { min_f(1.0, cur.check_prog + dt * 5.8) } else { cur.check_prog }
+
+    let bars: [f32; 9] = cur.bar_pos
+    let vels: [f32; 9] = cur.bar_vel
+    loop (i: u64 = 0) {
+        if i >= 9u64 { break }
+        let env = envelope(i)
+        let target: f32 = 0.14
+        if mode == MODE_PROCESSING {
+            let d = abs_f(i.to_f32() - 4.0)
+            let wave = 0.5 + 0.5 * std.f32.sin(phase * 1.35 - d * 0.95)
+            target = 0.18 + 0.78 * wave * env
+        } else if mode == MODE_RECORDING {
+            let breathe = 0.12 + 0.055 * (0.5 + 0.5 * std.f32.sin(phase + i.to_f32() * 0.75))
+            let energy = bands[i]
+            let flutter = 0.84 + 0.16 * std.f32.sin(phase * 2.2 + i.to_f32() * 1.7)
+            target = min_f(1.0, breathe + energy * 0.92 * env * flutter)
+        } else {
+            target = 0.10
+        }
+        let rising = target > (bars[i])
+        let k = if rising { 420.0 } else { 190.0 }
+        let c = if rising { 20.0 } else { 16.0 }
+        let cur_pos = bars[i]
+        let cur_vel = vels[i]
+        let b_acc = (target - cur_pos) * k - cur_vel * c
+        let n_vel = cur_vel + b_acc * dt
+        vels[i] = n_vel
+        bars[i] = clamp_f(cur_pos + n_vel * dt, 0.08, 1.05)
+        continue(i + 1u64)
+    }
+
+    let next = HudState {
+        bar_pos: bars,
+        bar_vel: vels,
+        scale: scale,
+        scale_vel: scale_vel,
+        opacity: opacity,
+        rim_flash: rim_flash,
+        aura: aura,
+        phase: phase,
+        check_prog: check_prog,
+        pill_w: pill_w,
+        pill_w_vel: pill_w_vel,
+        pill_h: pill_h,
+        pill_h_vel: pill_h_vel,
+        text_alpha: text_alpha,
+        text_pulse: text_pulse,
+        scroll_y: scroll_y,
+        scroll_vel: scroll_vel,
+        measured_text_h: cur.measured_text_h,
+        peak_text_h: cur.peak_text_h,
+        has_live_text: cur.has_live_text,
+        mode: mode,
+        locked: locked,
+    }
+    let alive = !(mode == MODE_CLOSING && opacity < 0.015)
+    (next, alive)
+}
+
+pub fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn abs_f(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}

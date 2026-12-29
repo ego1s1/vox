@@ -1,0 +1,339 @@
+namespace vox.text
+
+
+pub fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = loop (i: u64 = 0) {
+        if i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 13u8 || s.byte(i) == 10u8) {
+            continue(i + 1)
+        } else {
+            break i
+        }
+    }
+    let b: u64 = loop (j: u64 = n) {
+        if j > a && (s.byte(j - 1) == 32u8 || s.byte(j - 1) == 9u8 || s.byte(j - 1) == 13u8 || s.byte(j - 1) == 10u8) {
+            continue(j - 1)
+        } else {
+            break j
+        }
+    }
+    if b > a { s[a..b].clone() } else { "" }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn is_word_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+pub fn apply_replacements(input: str, reps: Vec<(str, str)>) -> str {
+    if reps.is_empty() || input.is_empty() {
+        return input.clone()
+    }
+    let out: str = input.clone()
+    for kv in reps {
+        let needle = to_lower_ascii(kv.0)
+        if needle.is_empty() {
+            continue
+        }
+        let low = to_lower_ascii(out.clone())
+        let next: str = ""
+        let n = out.len()
+        let nlen = needle.len()
+        let pos: u64 = 0u64
+        loop {
+            if pos >= n {
+                break
+            }
+            let found_opt: Option<u64> = if pos + nlen <= n {
+                let at: u64 = pos
+                let hit: Option<u64> = .None
+                loop {
+                    if at + nlen > n {
+                        break
+                    }
+                    if low[at..at + nlen] == needle {
+                        hit = .Some(at)
+                        break
+                    }
+                    at += 1u64
+                }
+                hit
+            } else {
+                .None
+            }
+            let found = found_opt ?? {
+                next.push(out[pos..].clone())
+                break
+            }
+            let left_ok = found == 0u64 || !is_word_char(out.byte(found - 1u64))
+            let end = found + nlen
+            let right_ok = end == n || !is_word_char(out.byte(end))
+            if left_ok && right_ok {
+                if found > pos {
+                    next.push(out[pos..found].clone())
+                }
+                next.push(kv.1)
+                pos = end
+            } else {
+                let upto = found + 1u64
+                if upto > pos {
+                    next.push(out[pos..upto].clone())
+                }
+                pos = found + 1u64
+            }
+        }
+        out = next
+    }
+    out
+}
+
+pub fn is_filler_word(tok: str) -> bool {
+    let low = to_lower_ascii(tok.clone())
+    loop {
+        if low.is_empty() {
+            break
+        }
+        let last = low.byte(low.len() - 1u64)
+        if last == 44u8 || last == 46u8 || last == 59u8 || last == 33u8 {
+            low = low[0..low.len() - 1u64].clone()
+            continue
+        } else {
+            break
+        }
+    }
+    low == "uh" || low == "um" || low == "uhh" || low == "umm" || low == "uhhh" || low == "ummm"
+}
+
+pub fn looks_like_url_or_email(tok: str) -> bool {
+    let low = to_lower_ascii(tok.clone())
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.") {
+        return true
+    }
+    let at_opt: Option<u64> = loop (i: u64 = 0) {
+        if i >= low.len() {
+            break .None
+        }
+        if low.byte(i) == 64u8 {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+    let at = at_opt ?? return false
+    if !(at > 0u64 && at + 3u64 < low.len()) {
+        return false
+    }
+    let dot_opt: Option<u64> = loop (i: u64 = at + 1u64) {
+        if i >= low.len() {
+            break .None
+        }
+        if low.byte(i) == 46u8 {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+    let dot = dot_opt ?? return false
+    dot > at + 1u64 && dot + 1u64 < low.len()
+}
+
+fn is_trim_punct_ascii(c: u8) -> bool {
+    c == 46u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 33u8 || c == 34u8 || c == 39u8
+}
+
+fn starts_with_smart_quote(s: str) -> bool {
+    if s.len() >= 3u64 && s.byte(0u64) == 226u8 && s.byte(1u64) == 128u8 {
+        let b = s.byte(2u64)
+        return b == 156u8 || b == 157u8 || b == 152u8 || b == 153u8
+    }
+    false
+}
+
+fn ends_with_smart_quote(s: str) -> bool {
+    let n = s.len()
+    if n >= 3u64 && s.byte(n - 3u64) == 226u8 && s.byte(n - 2u64) == 128u8 {
+        let b = s.byte(n - 1u64)
+        return b == 156u8 || b == 157u8 || b == 152u8 || b == 153u8
+    }
+    false
+}
+
+pub fn clean_token_minimal_punct(input: str) -> str {
+    let tok: str = input.clone()
+    if tok.is_empty() {
+        return ""
+    }
+    if looks_like_url_or_email(tok.clone()) {
+        loop {
+            if tok.is_empty() {
+                break
+            }
+            if is_trim_punct_ascii(tok.byte(tok.len() - 1u64)) {
+                tok = tok[0..tok.len() - 1u64].clone()
+                continue
+            } else if ends_with_smart_quote(tok.clone()) {
+                tok = tok[0..tok.len() - 3u64].clone()
+                continue
+            } else {
+                break
+            }
+        }
+        return tok
+    }
+    loop {
+        if tok.is_empty() {
+            break
+        }
+        if is_trim_punct_ascii(tok.byte(0u64)) {
+            tok = tok[1..].clone()
+            continue
+        } else if starts_with_smart_quote(tok.clone()) {
+            tok = tok[3..].clone()
+            continue
+        } else {
+            break
+        }
+    }
+    loop {
+        if tok.is_empty() {
+            break
+        }
+        if is_trim_punct_ascii(tok.byte(tok.len() - 1u64)) {
+            tok = tok[0..tok.len() - 1u64].clone()
+            continue
+        } else if ends_with_smart_quote(tok.clone()) {
+            tok = tok[0..tok.len() - 3u64].clone()
+            continue
+        } else {
+            break
+        }
+    }
+    loop {
+        let n = tok.len()
+        if n >= 2u64 && ((tok.byte(n - 2u64) == 33u8 && tok.byte(n - 1u64) == 63u8) || (tok.byte(n - 2u64) == 63u8 && tok.byte(n - 1u64) == 33u8)) {
+            let t2: str = tok[0..n - 2u64].clone()
+            t2.push("?")
+            tok = t2
+            continue
+        } else {
+            break
+        }
+    }
+    if tok.len() >= 2u64 && (tok.byte(tok.len() - 1u64) == 41u8 || tok.byte(tok.len() - 1u64) == 93u8) {
+        let close_byte = tok.byte(tok.len() - 1u64)
+        let t2: str = tok[0..tok.len() - 1u64].clone()
+        loop {
+            if t2.is_empty() {
+                break
+            }
+            let last = t2.byte(t2.len() - 1u64)
+            if last == 46u8 || last == 44u8 || last == 59u8 || last == 58u8 || last == 33u8 {
+                t2 = t2[0..t2.len() - 1u64].clone()
+                continue
+            } else {
+                break
+            }
+        }
+        if close_byte == 41u8 {
+            t2.push(")")
+        } else {
+            t2.push("]")
+        }
+        tok = t2
+    }
+    let only_punct = !tok.is_empty() && tok != "?"
+    if only_punct {
+        loop (i: u64 = 0) {
+            if i >= tok.len() {
+                break
+            }
+            let c = tok.byte(i)
+            if !is_trim_punct_ascii(c) && c != 63u8 && c != 45u8 {
+                only_punct = false
+                break
+            }
+            continue(i + 1u64)
+        }
+    }
+    if only_punct {
+        return ""
+    }
+    tok
+}
+
+fn split_ws_tokens(text: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    loop {
+        while i < n && (text.byte(i) == 32u8 || text.byte(i) == 9u8 || text.byte(i) == 10u8 || text.byte(i) == 11u8 || text.byte(i) == 12u8 || text.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !(text.byte(i) == 32u8 || text.byte(i) == 9u8 || text.byte(i) == 10u8 || text.byte(i) == 11u8 || text.byte(i) == 12u8 || text.byte(i) == 13u8) {
+            i += 1u64
+        }
+        toks.push(text[start..i].clone())
+    }
+    toks
+}
+
+pub fn postprocess_text(input: str, cfg: vox.config.Config) -> str {
+    let text = trim_ws(input.clone())
+    if text.is_empty() {
+        return ""
+    }
+    text = apply_replacements(text.clone(), cfg.replacements.clone())
+    if cfg.minimal_punctuation {
+        let bytes = std.bytes.of_str(text.clone())
+        let n = bytes.len()
+        let buf = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            let b0 = bytes.get_cloned(i) ?? 0u8
+            if i + 2u64 < n && b0 == 226u8 && (bytes.get_cloned(i + 1u64) ?? 0u8) == 128u8 && ((bytes.get_cloned(i + 2u64) ?? 0u8) == 147u8 || (bytes.get_cloned(i + 2u64) ?? 0u8) == 148u8) {
+                buf.push_byte(32u8)
+                continue(i + 3u64)
+            } else {
+                buf.push_byte(b0)
+                continue(i + 1u64)
+            }
+        }
+        text = buf.to_str() catch { std.Malformed { .. } => text.clone() }
+    }
+    if cfg.clean_fillers || cfg.minimal_punctuation {
+        let joined: str = ""
+        let toks = split_ws_tokens(text.clone())
+        for raw_tok in toks {
+            let tok: str = raw_tok.clone()
+            if cfg.clean_fillers && is_filler_word(tok.clone()) {
+                continue
+            }
+            if cfg.minimal_punctuation {
+                tok = clean_token_minimal_punct(tok.clone())
+                if tok.is_empty() {
+                    continue
+                }
+            }
+            if tok == "?" && !joined.is_empty() {
+                joined.push("?")
+            } else {
+                if !joined.is_empty() {
+                    joined.push(" ")
+                }
+                joined.push(tok.clone())
+            }
+        }
+        text = joined
+    }
+    if cfg.lowercase {
+        text = to_lower_ascii(text.clone())
+    }
+    trim_ws(text.clone())
+}
