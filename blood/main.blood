@@ -55,7 +55,56 @@ pub struct VoxHudState {
     pub _pad1: [u8; 3],
 }
 
+// Vocabulary arena bridge (VoxSys): copies words into the shim single
+// slot and returns the const char** address (0 = NULL/empty). The shim
+// copies the bytes, so the word strings need not outlive the call, but
+// transcribe_run must finish before end_vocab() (single-slot reuse).
+pub fn begin_vocab(words: Vec<str>) -> u64 needs { VoxSys, std.mem.Arena } fails { std.Malformed } {
+    if words.is_empty() { return 0u64 }
+    let blob: Vec<u8> = Vec.with_capacity(256u64)
+    for w in words {
+        blob.push_bytes(std.bytes.of_str(w.clone()))
+        blob.push(0u8)
+    }
+    VoxSys.vox_vocab_begin(blob, blob.len().to_i32())
+}
+
+pub fn end_vocab() needs { VoxSys } {
+    VoxSys.vox_vocab_free()
+}
+
+// Build the packed shim menu from a pure decision list. Titles are copied
+// into the Arena as CStrs; returns (packed, titles) — the caller keeps
+// `titles` alive until after vox_menu_set_items / probe render returns.
+pub fn pack_menu(items: Vec<vox.menu.MenuItem>) -> (Vec<vox.MenuItem>, Vec<std.ffi.CStr>) needs { std.mem.Arena } fails { std.Malformed } {
+    let packed: Vec<vox.MenuItem> = []
+    let titles: Vec<std.ffi.CStr> = []
+    for it in items {
+        let c = std.ffi.CStr.from_str(it.title.clone())?
+        titles.push(c)
+        packed.push(MenuItem { title: std.ffi.CStr.as_ptr(c), kind: it.kind, id: it.id, on: if it.on { 1 } else { 0 }, enabled: if it.enabled { 1 } else { 0 } })
+    }
+    (packed.clone(), titles.clone())
+}
+
+pub fn push_menu(items: Vec<vox.menu.MenuItem>) -> i32 needs { VoxSys, std.mem.Arena } fails { std.Malformed } {
+    let (packed, _titles) = pack_menu(items)?
+    VoxSys.vox_menu_set_items(packed, packed.len().to_i32())
+}
+
 pub const SYNTHETIC_TAG: i64 = 1448040497
+
+// MenuItem mirrors vox_shim.h VoxMenuItem (24 B): title addr + kind/id/on.
+// The title is a raw CStr address (0 = empty) because pointer fields are
+// refused inside @repr(C) records at this seam; builders use CStr.as_ptr.
+@repr(C) @derive(Copy)
+pub struct MenuItem {
+    pub title: u64,
+    pub kind: i32,
+    pub id: i32,
+    pub on: i32,
+    pub enabled: i32,
+}
 
 // Shim extern services. VoxSys is the GUI/main-thread surface; Prewarmer is
 // shareable because the engine worker (Tasks fork) calls it off-thread.
@@ -64,19 +113,23 @@ shareable extern service Prewarmer {
 }
 
 shareable extern service VoxSys {
-    fn vox_app_run(state: u64) -> i32 = "vox_app_run"
+    fn vox_app_run(state: u64, show_menu_bar: bool) -> i32 = "vox_app_run"
+    fn vox_vocab_begin(@ptr blob: [u8], n: i32) -> u64 = "vox_vocab_begin"
+    fn vox_vocab_free() -> () = "vox_vocab_free"
+    fn vox_menu_set_items(@ptr items: [vox.MenuItem], n: i32) -> i32 = "vox_menu_set_items"
+    fn vox_menu_probe_render(@ptr items: [vox.MenuItem], n: i32) -> i32 = "vox_menu_probe_render"
     fn vox_tap_install(state: u64) -> bool = "vox_tap_install"
     fn vox_is_synthetic(ud: i64) -> bool = "vox_is_synthetic"
     fn vox_audio_start(sid: u32, mic_uid: std.ffi.CStr) -> bool = "vox_audio_start"
     fn vox_audio_start_async(sid: u32, mic_uid: std.ffi.CStr) -> bool = "vox_audio_start_async"
     fn vox_audio_pcm_len() -> u64 = "vox_audio_pcm_len"
-    fn vox_audio_pcm_copy(mut out: [f32], cap: u64) -> u64 = "vox_audio_pcm_copy"
-    fn vox_audio_levels(mut bands: [f32], mut level: f32) -> () = "vox_audio_levels"
+    fn vox_audio_pcm_copy(@ptr mut out: [f32], cap: u64) -> u64 = "vox_audio_pcm_copy"
+    fn vox_audio_levels(@ptr mut bands: [f32], mut level: f32) -> () = "vox_audio_levels"
     fn vox_audio_stop(sid: u32) -> u64 = "vox_audio_stop"
-    fn vox_audio_snapshot(sid: u32, last_snap: u64, min_delta: u64, mut out: [f32], cap: u64, mut voice: u64, mut len: u64) -> bool = "vox_audio_snapshot"
+    fn vox_audio_snapshot(sid: u32, last_snap: u64, min_delta: u64, @ptr mut out: [f32], cap: u64, mut voice: u64, mut len: u64) -> bool = "vox_audio_snapshot"
     fn vox_audio_last_voice() -> u64 = "vox_audio_last_voice"
     fn vox_audio_probe(mic_uid: std.ffi.CStr, sid: u32, wait_ms: u64, mut len_out: u64) -> i32 = "vox_audio_probe"
-    fn vox_detect_target(mut buf: [u8], cap: u64) -> i32 = "vox_detect_target"
+    fn vox_detect_target(@ptr mut buf: [u8], cap: u64) -> i32 = "vox_detect_target"
     fn vox_deliver_text(text: std.ffi.CStr, target: i32) -> bool = "vox_deliver_text"
     fn vox_play_blip(start_sound: bool, enabled: bool, volume: f32) -> () = "vox_play_blip"
     fn vox_hud_show(state: u64) -> () = "vox_hud_show"
@@ -86,6 +139,13 @@ shareable extern service VoxSys {
     fn vox_hud_set_text(text: std.ffi.CStr) -> () = "vox_hud_set_text"
     fn vox_hud_measured_height() -> f32 = "vox_hud_measured_height"
     fn vox_tap_trampoline_for_test(mut ev: TapEvent, state: u64) -> i32 = "vox_tap_trampoline_for_test"
+    fn vox_set_icon(active: bool, ready: bool) -> () = "vox_set_icon"
+    fn vox_icon_state() -> i32 = "vox_icon_state"
+    fn vox_open_config(path: std.ffi.CStr) -> i32 = "vox_open_config"
+    fn vox_menu_action_for_test(kind: i32, id: i32, on: i32, state: u64) -> i32 = "vox_menu_action_for_test"
+    fn vox_menu_drops() -> i32 = "vox_menu_drops"
+    fn vox_menu_probe_enabled_packed() -> i32 = "vox_menu_probe_enabled_packed"
+    fn vox_last_open_result() -> i32 = "vox_last_open_result"
 }
 
 // --history helpers (slice1 ownership; atoi mirrors upstream argc parse).
@@ -167,15 +227,20 @@ fn now_line(msg: str) -> str needs { std.sys.Clock } {
     vox.log.vlog_line(msg.clone())
 }
 
-// ANE prewarm seam (vox.mm:716): shim resolves the weak transcribe symbol
-// via dlsym; false means absent and the caller runs a silent buffer.
-pub fn prewarm_ane(session: vox.transcribe_svc.SessionHandle, long_bucket: bool) -> bool needs { Prewarmer } {
+// ANE prewarm seam (vox.mm:716): direct FFI call (strong ref pulls
+// model.cpp.o; PR6 measured the old shim dlsym never resolved). The shim
+// vox_prewarm_ane weak+dlsym fallback stays for other callers/tests.
+pub fn prewarm_ane(session: vox.transcribe_svc.SessionHandle, long_bucket: bool) -> bool needs { Prewarmer, vox.transcribe_svc.Transcribe } {
+    let ok = vox.transcribe_svc.Transcribe.parakeet_prewarm_ane(session, long_bucket)
+    if ok {
+        return true
+    }
     Prewarmer.vox_prewarm_ane(vox.transcribe_svc.SessionHandle.raw_addr(session), long_bucket)
 }
 
 // Double-wake prewarm (vox.mm:709-733): force gate, ANE call, second call
 // on double wake, silent-run fallback. Returns elapsed ms for logging.
-pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool, force: bool, double_wake: bool, has_run: bool, last_run_ns: i64) -> i64 needs { vox.transcribe_svc.Transcribe, Prewarmer, std.sys.Clock } {
+pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool, force: bool, double_wake: bool, has_run: bool, last_run_ns: i64) -> i64 needs { vox.transcribe_svc.Transcribe, Prewarmer, std.sys.Clock, std.sys.Stdio } {
     if !force && has_run {
         let since = (mono_ns() - last_run_ns) / 1000000
         if since < 900 {
@@ -188,20 +253,26 @@ pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool
         let _ = prewarm_ane(session, long_bucket)
     }
     if !ok {
-        if long_bucket {
-            vox.engine.silent_run(session, 80000, true)
-        } else {
-            vox.engine.silent_run(session, 24000, false)
-        }
-        // silent_run already tried the hook; a second silent buffer is the
-        // upstream transcribe_run fallback with timestamps=NONE.
+        // Upstream fallback is ONE silent transcribe_run (vox.mm:721-727).
+        // PR6: the old code called silent_run twice here, and silent_run
+        // itself re-tried the (unresolvable) ANE hook before each run, so
+        // a cold prewarm paid up to 2 full silent inferences where upstream
+        // pays the ANE call or one inference. silent_run now runs the
+        // buffer directly once (its hook attempt is prewarm_ane above).
         if long_bucket {
             vox.engine.silent_run(session, 80000, true)
         } else {
             vox.engine.silent_run(session, 24000, false)
         }
     }
-    (mono_ns() - t0) / 1000000
+    let elapsed_ms = (mono_ns() - t0) / 1000000
+    // Upstream vlog (vox.mm:731): prewarm(T60|T144,ane|full[x2]) Nms.
+    let bucket = if long_bucket { "T144" } else { "T60" }
+    let kind = if ok { "ane" } else { "full" }
+    let wake = if ok && double_wake { "x2" } else { "" }
+    let msg = "prewarm($bucket,$kind$wake) ${elapsed_ms}ms"
+    let _ = try std.sys.Stdio.write_err_bytes(now_line(msg.clone()).clone())
+    elapsed_ms
 }
 
 // --bench / --bench-cold parity (vox.mm:2802-2839): wav fail rc1 plain
@@ -209,7 +280,7 @@ pub fn prewarm_sync(session: vox.transcribe_svc.SessionHandle, long_bucket: bool
 // Cold mode sleeps 3s then prewarms the matching bucket (double wake).
 // Config comes from load_config (slice1); VOX_MODEL_PATH/VOX_ANE_DIR env
 // overrides win when non-empty (test seam, slice2).
-fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, Prewarmer, std.Unsafe, std.mem.Arena, std.tasks.Tasks } {
+fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, Prewarmer, std.Unsafe, std.mem.Arena, std.tasks.Tasks, VoxSys } {
     try {
         let loaded_wav = vox.wav.load_wav_16k(wav_path.clone())
         let pcm_orig = match loaded_wav {
@@ -386,6 +457,151 @@ pub fn run_probe2() -> u8 needs { VoxSys, Prewarmer, std.sys.Stdio, std.mem.Aren
     0u8
 }
 
+// Vocabulary ABI probe (no models): two sequential begin_vocab calls with
+// different word lists must each expose the right strings through the
+// returned const char** (read back via std.ffi.Ptr<CStr>), and free must
+// reset to NULL. Proves the single-slot worker-confined arena contract.
+pub fn run_vocab_probe() -> u8 needs { VoxSys, std.sys.Stdio, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed } {
+    let a1 = begin_vocab(["alpha", "beta"])?
+    let ok1 = vocab_reads_match(a1, ["alpha", "beta"])?
+    let a2 = begin_vocab(["gamma"])?
+    let ok2 = vocab_reads_match(a2, ["gamma"])?
+    end_vocab()
+    let a3 = begin_vocab([])?
+    std.sys.Stdio.write_out("vocab_probe first_ok=$ok1 second_ok=$ok2 second_addr=$a2 empty_addr=$a3\n")?
+    if ok1 && ok2 && a3 == 0u64 { 0u8 } else { 3u8 }
+}
+
+fn cstr_bytes_at(raw_addr: u64) -> str needs { std.Unsafe } fails { std.Malformed } {
+    if raw_addr == 0u64 { return "" }
+    let sb: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(raw_addr)
+    let bytes: Vec<u8> = []
+    loop (j: u64 = 0) {
+        let b: u8 = std.ffi.Ptr.read_at<u8>(sb, j)
+        if b == 0u8 { break }
+        bytes.push(b)
+        continue(j + 1u64)
+    }
+    std.bytes.to_str(bytes.view_of())?
+}
+
+fn vocab_reads_match(addr: u64, expected: Vec<str>) -> bool needs { std.Unsafe } fails { std.Malformed } {
+    if addr == 0u64 { return expected.is_empty() }
+    let base: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(addr)
+    let n = expected.len()
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        let raw_addr: u64 = std.ffi.Ptr.read_at<u64>(base, i)
+        let s = cstr_bytes_at(raw_addr)?
+        if s != (expected.get_cloned(i) ?? "") { return false }
+        continue(i + 1u64)
+    }
+}
+
+// Menu probe (no clicking, no AX trust): builds the pure decision list
+// for a fixture (show_menu_bar=true, 3 history entries, toggles flipped:
+// min-punct off, sounds off) and renders it offscreen via
+// vox_menu_probe_render. Prints count + titles; rc0 iff render count
+// matches the decision list length.
+pub fn run_menu_probe() -> u8 needs { VoxSys, std.sys.Stdio, std.mem.Arena, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let cfg = vox.config.defaults()
+    let flipped = vox.menu.apply_toggle(cfg.clone(), 0)
+    let flipped2 = vox.menu.apply_toggle(flipped, 4)
+    let recent: Vec<str> = ["hello world", "second dictation", "third item"]
+    let items = vox.menu.menu_state(flipped2.clone(), recent, true, true, 0, 0)
+    let (packed, _titles) = pack_menu(items.clone())?
+    let rendered = VoxSys.vox_menu_probe_render(packed, packed.len().to_i32())
+    std.sys.Stdio.write_out("menu_probe count=${items.len()} rendered=$rendered show_menu_bar=${flipped2.show_menu_bar}\n")?
+    for it in items {
+        std.sys.Stdio.write_out("menu_item kind=${it.kind} id=${it.id} on=${it.on} title=${it.title}\n")?
+    }
+    if rendered == items.len().to_i32() { 0u8 } else { 3u8 }
+}
+
+
+// --menu-probe2 (PR7): REAL shim action path, no AX clicking.
+// Sets HOME to a temp dir (setenv reaches std.sys.Env — probe8),
+// writes a fixture config, boxes state, then:
+//   icon launch (false,false) -> begin-ready (true,true) ->
+//   toggle 0 via vox_menu_action_for_test (shim selector -> Blood
+//   export -> real save) -> assert disk flipped + box flipped ->
+//   open (kind 3, returns opened flag) -> edit fixture on disk ->
+//   reload (kind 4) -> assert box picked up edit.
+// rc0 iff every assert holds.
+pub fn run_menu_probe2() -> u8 needs { VoxSys, vox.transcribe_svc.EnvSet, std.sys.Stdio, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let home = "/tmp/vox-menu-probe2-home"
+    let _md = try std.sys.Fs.make_dir_all("/tmp/vox-menu-probe2-home/.config/vox")
+    let _ = _md
+    let hn = std.ffi.CStr.from_str("HOME")?
+    let hv = std.ffi.CStr.from_str(home)?
+    let _sr = vox.transcribe_svc.EnvSet.setenv(hn, hv, 1)
+    let _ = _sr
+    let fixture = "{\"minimal_punctuation\": true, \"lowercase\": true, \"clean_fillers\": true, \"sounds\": true, \"live_transcript\": true, \"show_menu_bar\": true}"
+    std.sys.Fs.write("/tmp/vox-menu-probe2-home/.config/vox/config.json", std.bytes.of_str(fixture))?
+    let cfg0 = vox.config.load_config()
+    let st = vox.controller.fresh_state(cfg0)
+    let raw = std.hot.try_box_new_shared(move st)
+    let handle: u64 = match raw {
+        .Ok(h) => h,
+        .Err(st2) => {
+            let _c = vox.controller.consume_back(.Some(st2))
+            std.sys.Stdio.write_out("menu_probe2 box FAILED\n")?
+            return 9u8
+        },
+    }
+    // Icon: launch state (setupStatusItem NO/NO) then engine-ready
+    // (NO/YES) then begin (YES/YES) — mirrors vox.mm call sites.
+    VoxSys.vox_set_icon(false, false)
+    let ic0 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(false, true)
+    let ic1 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(true, true)
+    let ic2 = VoxSys.vox_icon_state()
+    VoxSys.vox_set_icon(false, true)
+    let ic3 = VoxSys.vox_icon_state()
+    // Enabled flags via offscreen render of the real decision list.
+    let items0 = vox.menu.menu_state(cfg0.clone(), [], true, true, 0, 0)
+    let (packed0, _t0) = pack_menu(items0.clone())?
+    let rendered0 = VoxSys.vox_menu_probe_render(packed0, packed0.len().to_i32())
+    let _ = rendered0
+    let (oe, re_) = vox_menu_probe_enabled_flags()
+    // Toggle 0 (minimal_punctuation true->false) through the shim.
+    let rc_tog = VoxSys.vox_menu_action_for_test(2, 0, 0, handle)
+    let disk1 = vox.config.load_config()
+    let box1 = peek_cfg(handle)
+    let disk_minp = disk1.minimal_punctuation
+    // Open (kind 3): export rc 0; shim open result via getter
+    // (2 = path valid without an app, 1 = opened live).
+    let rc_open = VoxSys.vox_menu_action_for_test(3, -1, 0, handle)
+    let open_result = VoxSys.vox_last_open_result()
+    // Reload: flip lowercase on disk, drive kind 4, box must follow.
+    let fixture2 = "{\"minimal_punctuation\": false, \"lowercase\": false, \"clean_fillers\": true, \"sounds\": true, \"live_transcript\": true, \"show_menu_bar\": true}"
+    std.sys.Fs.write("/tmp/vox-menu-probe2-home/.config/vox/config.json", std.bytes.of_str(fixture2))?
+    let rc_rel = VoxSys.vox_menu_action_for_test(4, -1, 0, handle)
+    let box2 = peek_cfg(handle)
+    let drops_packed = VoxSys.vox_menu_drops()
+    let dr = drops_packed & 0xFFFF
+    let en = (drops_packed >> 16) & 0xFF
+    let dn = (drops_packed >> 24) & 0xFF
+    std.sys.Stdio.write_out("menu_probe2 icons=$ic0/$ic1/$ic2/$ic3 enabled_open=$oe enabled_reload=$re_ toggle_rc=$rc_tog disk_minp=$disk_minp box_minp=${box1.0} box_lower_before=${box1.1} open_rc=$rc_open open_result=$open_result reload_rc=$rc_rel box_minp_after=${box2.0} box_lower_after=${box2.1} drops=$dr enqueued=$en drained=$dn\n")?
+    let ok = ic0 == 0 && ic1 == 2 && ic2 == 3 && ic3 == 2 && oe == 1 && re_ == 1 && rc_tog == 0 && disk_minp == false && box1.0 == false && box1.1 == true && rc_open == 0 && (open_result == 1 || open_result == 2) && rc_rel == 0 && box2.0 == false && box2.1 == false
+    if ok { 0u8 } else { 4u8 }
+}
+
+pub fn peek_cfg(state: u64) -> (bool, bool) needs { std.mem.Arena } {
+    let taken = std.hot.try_box_take<vox.controller.CtrlState>(state)
+    let .Some(v) = taken else { return (false, false) }
+    let out = (v.cfg.minimal_punctuation, v.cfg.lowercase)
+    let back = std.hot.try_box_put(state, move v)
+    let _pb = vox.controller.consume_back(move back)
+    out
+}
+
+pub fn vox_menu_probe_enabled_flags() -> (i32, i32) needs { VoxSys } {
+    let packed = VoxSys.vox_menu_probe_enabled_packed()
+    (packed & 1, (packed >> 1) & 1)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
     provide { std.sys.Clock.Live } {
@@ -429,6 +645,15 @@ pub fn main() -> u8 {
             if a0 == "--shim-probe2" {
                 return try { run_probe2()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
             }
+            if a0 == "--vocab-probe" {
+                return try { run_vocab_probe()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
+            if a0 == "--menu-probe" {
+                return try { run_menu_probe()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
+            if a0 == "--menu-probe2" {
+                return try { run_menu_probe2()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
         }
         // GUI path: build controller state, hand the opaque handle to the
         // shim (accessory app + [app run]). Blocks until quit. The engine
@@ -458,7 +683,7 @@ pub fn main() -> u8 {
                             vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
                         }
                     }
-                    let rc = VoxSys.vox_app_run(handle)
+                    let rc = VoxSys.vox_app_run(handle, cfg.show_menu_bar)
                     let _ = vox.controller.teardown(handle)
                     let joined = std.tasks.Task.join_ok(move tk)
                     let _j = joined

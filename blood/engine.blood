@@ -36,15 +36,15 @@ priv fn set_ane_dir(dir: str) needs { vox.transcribe_svc.EnvSet, std.mem.Arena }
     let _ = vox.transcribe_svc.EnvSet.setenv(name, val, 1)
 }
 
-// Silent-run fallback (vox.mm:721-727): when the shim ANE prewarm hook
-// reports unavailable, run the session once on a silent buffer so the ANE
-// buckets compile lazily on first real use instead. 24000 samples hits the
-// T60 bucket, 80000 the T144 bucket (vox.mm:580-581).
-pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, long_bucket: bool) needs { vox.transcribe_svc.Transcribe, vox.Prewarmer } {
-    let warmed = vox.prewarm_ane(session, long_bucket)
-    if warmed {
-        return
-    }
+// Silent-run fallback executor (vox.mm:721-727): run the session once on a
+// silent buffer so the ANE buckets compile lazily on first real use.
+// 24000 samples hits the T60 bucket, 80000 the T144 bucket (vox.mm:580-581).
+// PR6: the ANE hook attempt is the caller's job (prewarm_sync / load call
+// vox.prewarm_ane first, exactly like vox.mm prewarm_sync). The old body
+// re-tried the hook here, and with the hook unresolvable (PR6 root cause)
+// every load paid hook+inference x2 where upstream pays ANE-or-inference.
+pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, long_bucket: bool) needs { vox.transcribe_svc.Transcribe } {
+    let _ = long_bucket
     let buf: Vec<f32> = Vec.with_capacity(n_samples)
     loop (i: u64 = 0) {
         if i >= n_samples { break }
@@ -59,7 +59,7 @@ pub fn silent_run(session: vox.transcribe_svc.SessionHandle, n_samples: u64, lon
 // Load sequence with prewarm smoke runs (vox.mm:637-644). Returns
 // .Ok(engine) on success or .Err(status_code) carrying the raw
 // transcribe_status discriminant (missing model file must yield 3).
-pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.mem.Arena } fails { std.Malformed } {
+pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.transcribe_svc.Transcribe, vox.transcribe_svc.EnvSet, vox.Prewarmer, std.mem.Arena, std.sys.Clock, std.sys.Stdio } fails { std.Malformed } {
     provide { std.mem.Arena } {
         set_ane_dir(ane_dir)?
         let path = std.ffi.CStr.from_str(model_path)?
@@ -85,8 +85,16 @@ pub fn load(model_path: str, ane_dir: str) -> Result<Engine, i32> needs { vox.tr
         }
         let .Some(session) = out_s else { return .Err(vox.transcribe_svc.Status.code(st2)) }
         let eng = Engine { model: .Some(model), session: .Some(session) }
-        silent_run(session, 24000, false)
-        silent_run(session, 80000, true)
+        // Prewarm both buckets via prewarm_sync (vox.mm:637-638): ANE hook
+        // first (vlog prewarm(T60/T144,ane) Nms), one silent inference only
+        // as fallback. Route via sync so load logs match upstream exactly.
+        let _pw0 = vox.prewarm_sync(session, false, true, false, false, 0i64)
+        let _pw1 = vox.prewarm_sync(session, true, true, false, false, 0i64)
+        // Dummy warmup run (vox.mm:641-644): compile & cache VocabularyBias
+        // + warm decoder weights once at startup. PR5/PR6 parity: upstream
+        // pays this in load(); Blood previously skipped it, deferring the
+        // cost (and VocabularyBias compile) to the first real run.
+        let _warm = silent_run(session, 24000, false)
         .Ok(eng)
     }
 }
@@ -110,20 +118,38 @@ pub fn session_raw(e: Engine) -> u64 {
 // Pads <8000 samples with zeros (vox.mm L737-739), timestamps=NONE, flashes
 // timings, then copies full_text immediately (borrowed session-owned ptr,
 // invalid after next run/free) and trims (vox.mm trim_ws).
-// Vocabulary: empty vocab (the --bench default config) passes null/0.
-// Non-empty vocab needs a CStr* array address; Blood 0.0.26 exposes no
-// slice-data-address helper (probed: no addr_of/ptr_of in std.sig), so a
-// non-empty list fails closed to empty text rather than passing a dangling
-// pointer. PR2 bench parity only exercises the empty-vocab path.
-pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
+// Vocabulary (vox.mm:740-751): non-empty lists are copied into the shim
+// arena (vox_vocab_begin) and the returned address is passed as
+// RunParams.vocabulary for exactly this one transcribe_run call. The
+// arena is single-slot and worker-confined (see vox_shim.h); run_once
+// owns the engine session, so calls are serialized by the single worker.
+// Empty vocab passes 0/0 exactly like upstream.
+pub fn run_once(mut e: Engine, move pcm: Vec<f32>, vocabulary: Vec<str>) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena, vox.VoxSys } fails { std.Malformed } {
     let .Some(session) = e.session else { return .None }
     let buf: Vec<f32> = Vec.with_capacity(if pcm.len() < 8000 { 8000 } else { pcm.len() })
     for x in pcm { buf.push(x) }
     while buf.len() < 8000 { buf.push(0.0) }
     let rp = vox.transcribe_svc.run_params()
     rp.timestamps = vox.transcribe_svc.Timestamps.None
-    if !vocabulary.is_empty() { return .None }
+    if !vocabulary.is_empty() {
+        let vaddr = vox.begin_vocab(vocabulary)?
+        if vaddr > 0u64 {
+            rp.vocabulary = vaddr
+            rp.n_vocabulary = vocabulary.len().to_i32()
+        }
+        // vocab buffer must outlive transcribe_run (vox.mm:740-751):
+        // keep the copies alive to the end of this fn after the run.
+        let _keep = vocabulary.clone()
+        let st = vox.transcribe_svc.Transcribe.run(session, buf, buf.len().to_i32(), rp)
+        vox.end_vocab()
+        let _ = _keep
+        return try { finish_run(session, st)? } catch { std.Malformed { .. } => .None }
+    }
     let st = vox.transcribe_svc.Transcribe.run(session, buf, buf.len().to_i32(), rp)
+    try { finish_run(session, st)? } catch { std.Malformed { .. } => .None }
+}
+
+fn finish_run(session: vox.transcribe_svc.SessionHandle, st: vox.transcribe_svc.Status) -> Option<RunResult> needs { vox.transcribe_svc.Transcribe, std.mem.Arena } fails { std.Malformed } {
     let tm = vox.transcribe_svc.timings()
     let tst = vox.transcribe_svc.Transcribe.get_timings(session, mut tm)
     let mel: f32 = 0.0
