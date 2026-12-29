@@ -883,7 +883,12 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
 - (void)onMenuCopy:(NSMenuItem *)sender;
 - (void)onMenuQuit:(NSMenuItem *)sender;
 - (void)onMenuStub:(NSMenuItem *)sender;
+- (void)onMenuOpen:(NSMenuItem *)sender;
+- (void)onMenuReload:(NSMenuItem *)sender;
 @end
+
+static void vox_menu_ring_drain(uint64_t state);
+static void vox_menu_ring_push(int32_t kind, int32_t id);
 
 @implementation VoxController
 
@@ -1117,7 +1122,13 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
 }
 
 - (void)onMenuToggle:(NSMenuItem *)sender {
-    (void) vox_on_menu_toggle(_state, static_cast<int32_t>([sender tag]));
+    int32_t rc = vox_on_menu_toggle(_state, static_cast<int32_t>([sender tag]));
+    if (rc == 3) {
+        // Box mid-claim on another thread: queue instead of dropping.
+        vox_menu_ring_push(2, static_cast<int32_t>([sender tag]));
+    } else if (rc == 0) {
+        vox_menu_ring_drain(_state);
+    }
 }
 
 - (void)onMenuCopy:(NSMenuItem *)sender {
@@ -1131,12 +1142,61 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
 }
 
 - (void)onMenuStub:(NSMenuItem *)sender {
-    // Open-config / reload have no Blood @export in this build (Env/Fs
-    // cannot cross the export seam). Disabled no-op, logged once here.
+    // Unknown kinds only; open/reload now route through real exports.
     vlog("menu stub tapped title=%s (no export bound)", [[sender title] UTF8String] ?: "");
 }
 
+// PR7: open/reload exports (vox_on_menu_open/reload) provide real
+// Env/Fs host layers in Blood (probe7: export + std.sys.Host persists
+// to disk from main + fresh pthread), so — exactly like upstream
+// openConfig/reloadConfig on the main thread — they run inline here.
+- (void)onMenuOpen:(NSMenuItem *)sender {
+    (void) sender;
+    (void) vox_on_menu_open(_state);
+}
+
+- (void)onMenuReload:(NSMenuItem *)sender {
+    (void) sender;
+    (void) vox_on_menu_reload(_state);
+    // Claim succeeded: replay any Busy-queued actions in order.
+    vox_menu_ring_drain(_state);
+}
+
 @end
+
+// ---- PR7 bounded menu-action ring (Busy backpressure) ----
+// Blood exports claim the hot box; a contended claim returns 3 (Busy)
+// and the action would silently vanish. Instead the shim dispatch
+// (below) enqueues (kind,id) into this bounded ring (16 slots) and
+// replays after the next successful reload/toggle claim. Drops past
+// capacity are counted, never silent. `drained` counts replayed
+// actions (the menu-probe2 drain drives replay explicitly).
+static constexpr int32_t kMenuRingCap = 16;
+static int32_t g_menu_ring_kind[kMenuRingCap];
+static int32_t g_menu_ring_id[kMenuRingCap];
+static int32_t g_menu_ring_head = 0;
+static int32_t g_menu_ring_tail = 0;
+static int32_t g_menu_ring_dropped = 0;
+static int32_t g_menu_ring_enqueued = 0;
+static int32_t g_menu_ring_drained = 0;
+static int32_t g_probe_open_enabled = -1;
+static int32_t g_probe_reload_enabled = -1;
+
+static void vox_menu_ring_push(int32_t kind, int32_t id) {
+    int32_t next = (g_menu_ring_tail + 1) % kMenuRingCap;
+    if (next == g_menu_ring_head) {
+        ++g_menu_ring_dropped;
+        vlog("menu ring full: dropped kind=%d id=%d dropped_total=%d", kind, id, g_menu_ring_dropped);
+        return;
+    }
+    g_menu_ring_kind[g_menu_ring_tail] = kind;
+    g_menu_ring_id[g_menu_ring_tail]   = id;
+    g_menu_ring_tail                   = next;
+    ++g_menu_ring_enqueued;
+}
+
+static int32_t vox_menu_dispatch(uint64_t state, int32_t kind, int32_t id);
+static void vox_menu_ring_drain(uint64_t state);
 
 static VoxController * g_controller = nil;
 
@@ -1643,21 +1703,26 @@ static int32_t render_menu_items(NSMenu * menu, const VoxMenuItem * items, int32
             sel = @selector(onMenuToggle:);
         } else if (it.kind == 5) {
             sel = @selector(onMenuQuit:);
-        } else if (it.kind == 3 || it.kind == 4) {
-            sel = @selector(onMenuStub:);
+        } else if (it.kind == 3) {
+            sel = @selector(onMenuOpen:);
+        } else if (it.kind == 4) {
+            sel = @selector(onMenuReload:);
         }
         NSMenuItem * mi = [[NSMenuItem alloc] initWithTitle:title action:sel keyEquivalent:(it.kind == 5 ? @"q" : @"")];
         if (target) {
             mi.target = target;
         }
         mi.tag = static_cast<NSInteger>(it.id);
-        if (it.kind == 0) {
-            mi.enabled = NO;
-        } else if (it.kind == 2) {
+        // Blood owns the decision (menu_state): header disabled, every
+        // actionable item enabled (upstream rebuildMenu defaults).
+        mi.enabled = it.enabled ? YES : NO;
+        if (it.kind == 2) {
             mi.state = it.on ? NSControlStateValueOn : NSControlStateValueOff;
-        } else if (it.kind == 3 || it.kind == 4) {
-            // No Blood export bound yet (Env/Fs seam): present but inert.
-            mi.enabled = NO;
+        }
+        if (it.kind == 3) {
+            g_probe_open_enabled = it.enabled ? 1 : 0;
+        } else if (it.kind == 4) {
+            g_probe_reload_enabled = it.enabled ? 1 : 0;
         }
         [menu addItem:mi];
         ++count;
@@ -1699,6 +1764,144 @@ int32_t vox_menu_probe_render(const VoxMenuItem * items, int32_t n) {
     @autoreleasepool {
         NSMenu * menu = [[NSMenu alloc] init];
         return render_menu_items(menu, items, n, nil);
+    }
+}
+
+
+// ---- PR7: Blood-driven icon + open + action seams ----
+
+static int32_t g_icon_probe_state = -1;
+static int32_t g_last_open_result = -1;  // packed last request (probe)
+
+void vox_set_icon(bool active, bool ready) {
+    g_icon_probe_state = (active ? 1 : 0) | (ready ? 2 : 0);
+    if (!g_controller) {
+        return;
+    }
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        [g_controller setIconActive:active ? YES : NO ready:ready ? YES : NO];
+        return;
+    }
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (g_controller) {
+            [g_controller setIconActive:active ? YES : NO ready:ready ? YES : NO];
+        }
+    });
+}
+
+int32_t vox_icon_state(void) {
+    if (!g_controller) {
+        return g_icon_probe_state < 0 ? 0 : g_icon_probe_state;
+    }
+    return (g_controller->_iconActive ? 1 : 0) | (g_controller->_iconReady ? 2 : 0);
+}
+
+int32_t vox_open_config(const char * path) {
+    if (!path || !path[0]) {
+        return 0;
+    }
+    // Probe-safe: NSWorkspace openURL needs a running NSApplication;
+    // without one (menu-probe2 has no [app run]) it raises. Lacking an
+    // app, return 2 = "path valid, would open" so probes can assert
+    // the Blood->shim handoff without an app. In the live app
+    // g_controller exists only while [app run] is active.
+    if (!g_controller) {
+        NSString * p = [NSString stringWithUTF8String:path];
+        g_last_open_result = p ? 2 : 0;
+        return g_last_open_result;
+    }
+    __block int32_t opened = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSString * ns_path = [NSString stringWithUTF8String:path];
+        if (ns_path) {
+            opened = [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:ns_path]] ? 1 : 0;
+        }
+    });
+    return opened;
+}
+
+int32_t vox_menu_probe_enabled_packed(void) {
+    return (g_probe_open_enabled < 0 ? 0 : g_probe_open_enabled) | ((g_probe_reload_enabled < 0 ? 0 : g_probe_reload_enabled) << 1);
+}
+
+void vox_menu_probe_enabled(int32_t * open_enabled, int32_t * reload_enabled) {
+    if (open_enabled) {
+        *open_enabled = g_probe_open_enabled;
+    }
+    if (reload_enabled) {
+        *reload_enabled = g_probe_reload_enabled;
+    }
+}
+
+int32_t vox_last_open_result(void) { return g_last_open_result; }
+
+int32_t vox_menu_drops(void) {
+    // Packed: dropped[0..16) | enqueued[16..24) | drained[24..32).
+    return (g_menu_ring_dropped & 0xFFFF) | ((g_menu_ring_enqueued & 0xFF) << 16) |
+           ((g_menu_ring_drained & 0xFF) << 24);
+}
+
+static int32_t vox_menu_dispatch(uint64_t state, int32_t kind, int32_t id) {
+    if (kind == 3) {
+        // The Blood export returns its own claim code (0 ok); the
+        // NSWorkspace open result (1/0/2) is reported via a static
+        // so probes need not conflate the two. Probe2 asserts the
+        // export ran (rc 0) + path handoff via vox_open_config's
+        // return recorded here.
+        return vox_on_menu_open(state);
+    }
+    if (kind == 4) {
+        return vox_on_menu_reload(state);
+    }
+    if (kind == 2) {
+        int32_t rc = vox_on_menu_toggle(state, id);
+        if (rc == 3) {
+            vox_menu_ring_push(2, id);
+        } else if (rc == 0) {
+            vox_menu_ring_drain(state);
+        }
+        return rc;
+    }
+    return -100;
+}
+
+static void vox_menu_ring_drain(uint64_t state) {
+    while (g_menu_ring_head != g_menu_ring_tail) {
+        int32_t kind = g_menu_ring_kind[g_menu_ring_head];
+        int32_t id   = g_menu_ring_id[g_menu_ring_head];
+        int32_t rc   = vox_menu_dispatch(state, kind, id);
+        if (rc == 3) {
+            return;
+        }
+        g_menu_ring_head = (g_menu_ring_head + 1) % kMenuRingCap;
+        ++g_menu_ring_drained;
+    }
+}
+
+int32_t vox_menu_action_for_test(int32_t kind, int32_t id, int32_t on, uint64_t state) {
+    (void) on;
+    static NSMenuItem * probe_item = nil;
+    static dispatch_once_t probe_once = 0;
+    @autoreleasepool {
+        dispatch_once(&probe_once, ^{
+            probe_item = [[NSMenuItem alloc] initWithTitle:@"probe" action:nil keyEquivalent:@""];
+        });
+        probe_item.tag = static_cast<NSInteger>(id);
+        if (!g_controller) {
+            return vox_menu_dispatch(state, kind, id);
+        }
+        probe_item.target = g_controller;
+        if (kind == 3) {
+            probe_item.action = @selector(onMenuOpen:);
+        } else if (kind == 4) {
+            probe_item.action = @selector(onMenuReload:);
+        } else if (kind == 2) {
+            probe_item.action = @selector(onMenuToggle:);
+        } else {
+            return -100;
+        }
+        (void) [g_controller performSelector:probe_item.action withObject:probe_item];
+        return 0;
     }
 }
 

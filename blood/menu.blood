@@ -27,24 +27,58 @@ pub struct MenuItem {
     pub kind: i32
     pub id: i32
     pub on: bool
+    pub enabled: bool
 }
 
-// History title truncation (vox.mm:2742-2747): titles longer than 54
-// composed characters are cut at the composed-character boundary at
-// index 54 and an ellipsis is appended. Blood operates on bytes here;
-// for ASCII history this matches the NSString composed-character cut,
-// for multi-byte text it may cut a grapheme — noted as a known
-// approximation (history text is dictations, typically ASCII-headed).
+// One UTF-8 scalar at byte i of b (valid str bytes): (utf16_units, bytes).
+// BMP scalars are 1 UTF-16 unit; astral scalars (>= U+10000, lead byte
+// 0xF0..) are a surrogate pair = 2 units. Continuation/invalid bytes
+// count as 1 unit / 1 byte (unreachable in a valid `str`, defensive).
+fn utf16_unit_at(b: [u8], i: u64) -> (u64, u64) {
+    let c: u8 = b[i]
+    if c < 128u8 { return (1u64, 1u64) }
+    if c >= 240u8 { return (2u64, 4u64) }
+    if c >= 224u8 { return (1u64, 3u64) }
+    if c >= 192u8 { return (1u64, 2u64) }
+    (1u64, 1u64)
+}
+
+// History title truncation (vox.mm:2741-2744): when title.length > 54
+// (NSString length = UTF-16 units), cut at
+// rangeOfComposedCharacterSequenceAtIndex:54 .location + "…".
+// rangeOfComposedCharacterSequenceAtIndex: returns the composed
+// character sequence (grapheme cluster) containing UTF-16 index 54,
+// so the cut drops that whole cluster: result = everything before the
+// cluster that contains index 54. Verified against a compiled ObjC
+// oracle (PR7): ascii60 -> 54+…; flag x30 (4 units/cluster) -> 13
+// clusters (52 units); ZWJ family x20 (8 units) -> 6; one giant
+// cluster -> "…" alone. Blood std.text.next_grapheme_bytes walks the
+// same extended grapheme clusters, so the walk below mirrors it.
 pub fn truncate_title(t: str) -> str {
-    if t.len() <= 54u64 { return t.clone() }
-    let head = t[0..54].clone()
-    let out = head.clone()
+    let b: [u8] = t
+    let n = t.len()
+    let cut = loop (at: u64 = 0u64, u16off: u64 = 0u64) {
+        if at >= n { break n }
+        let nxt = std.text.next_grapheme_bytes(b, at)
+        // Count UTF-16 units in cluster [at, nxt).
+        let u: u64 = loop (j: u64 = at, acc: u64 = 0u64) {
+            if j >= nxt { break acc }
+            let (units, adv0) = utf16_unit_at(b, j)
+            let adv = if j + adv0 > nxt { nxt - j } else { adv0 }
+            if adv == 0u64 { break acc + units }
+            continue(j + adv, acc + units)
+        }
+        if u16off + u > 54u64 { break at }
+        continue(nxt, u16off + u)
+    }
+    if cut >= n { return t.clone() }
+    let out = t[0..cut].clone()
     out.push("…")
     out
 }
 
 fn toggle_item(title: str, id: i32, on: bool) -> MenuItem {
-    MenuItem { title: title.clone(), kind: KIND_TOGGLE, id: id, on: on }
+    MenuItem { title: title.clone(), kind: KIND_TOGGLE, id: id, on: on, enabled: true }
 }
 
 // Full rebuildMenu list. `session_ready`/`tap_ready`/`last_infer_ms`/
@@ -57,31 +91,33 @@ fn toggle_item(title: str, id: i32, on: bool) -> MenuItem {
 // each tagged with its recent index; separator after when non-empty.
 // Then the 5 toggles in upstream order, separator, Open config,
 // Reload config, separator, Quit Vox (vox.mm:2750-2788).
+// Enabled mirrors upstream NSMenuItem defaults in rebuildMenu: header
+// explicitly disabled (2733); every actionable item enabled.
 pub fn menu_state(cfg: vox.config.Config, recent: Vec<str>, session_ready: bool, tap_ready: bool, last_infer_ms: i64, last_total_ms: i64) -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
     let header: str = if !session_ready { "Vox — Loading ANE model…" } else if !tap_ready { "Vox — Waiting for Accessibility…" } else if last_total_ms > 0 { "Vox — Ready (last: ${last_infer_ms}ms infer / ${last_total_ms}ms total)" } else { "Vox — Ready (hold Fn)" }
-    items.push(MenuItem { title: header.clone(), kind: KIND_HEADER, id: -1, on: false })
-    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false })
+    items.push(MenuItem { title: header.clone(), kind: KIND_HEADER, id: -1, on: false, enabled: false })
+    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
     if !recent.is_empty() {
         let n = if recent.len() > 5u64 { 5u64 } else { recent.len() }
         loop (i: u64 = 0) {
             if i >= n { break }
             let t = recent.get_cloned(i) ?? ""
-            items.push(MenuItem { title: truncate_title(t.clone()), kind: KIND_COPY, id: i.to_i32(), on: false })
+            items.push(MenuItem { title: truncate_title(t.clone()), kind: KIND_COPY, id: i.to_i32(), on: false, enabled: true })
             continue(i + 1u64)
         }
-        items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false })
+        items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
     }
     items.push(toggle_item("Minimal punctuation", TOGGLE_MIN_PUNCT, cfg.minimal_punctuation))
     items.push(toggle_item("Lowercase", TOGGLE_LOWER, cfg.lowercase))
     items.push(toggle_item("Clean fillers (uh/um)", TOGGLE_FILLERS, cfg.clean_fillers))
     items.push(toggle_item("Live transcript", TOGGLE_LIVE, cfg.live_transcript))
     items.push(toggle_item("Sounds", TOGGLE_SOUNDS, cfg.sounds))
-    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false })
-    items.push(MenuItem { title: "Open config.json", kind: KIND_OPEN, id: -1, on: false })
-    items.push(MenuItem { title: "Reload config", kind: KIND_RELOAD, id: -1, on: false })
-    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false })
-    items.push(MenuItem { title: "Quit Vox", kind: KIND_QUIT, id: -1, on: false })
+    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
+    items.push(MenuItem { title: "Open config.json", kind: KIND_OPEN, id: -1, on: false, enabled: true })
+    items.push(MenuItem { title: "Reload config", kind: KIND_RELOAD, id: -1, on: false, enabled: true })
+    items.push(MenuItem { title: "", kind: KIND_SEP, id: -1, on: false, enabled: false })
+    items.push(MenuItem { title: "Quit Vox", kind: KIND_QUIT, id: -1, on: false, enabled: true })
     items
 }
 
@@ -101,6 +137,17 @@ pub fn apply_toggle(move cfg: vox.config.Config, toggle_id: i32) -> vox.config.C
         out.sounds = !cfg.sounds
     }
     out
+}
+
+// Whether the upstream toggle handler also calls _engine.update_config
+// (vox.mm:2662/2670/2678/2693).toggleSounds (2683-2688) is the lone
+// exception: flip + save + rebuild only. In Blood the boxed CtrlState
+// cfg is the single config source (worker re-claims it fresh per job /
+// live snapshot, mirroring VoxEngine.cfg reads under cfg_mu at
+// vox.mm:790/885/916), so every toggle lands at the next run; this
+// predicate preserves the upstream asymmetry for the record/tests.
+pub fn toggle_updates_engine(toggle_id: i32) -> bool {
+    toggle_id != TOGGLE_SOUNDS
 }
 
 // History copy target (vox.mm:2650-2657): clipboard-only copy of

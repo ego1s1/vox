@@ -38,7 +38,7 @@ Tests: `config_tests` (12), `history_tests` (5), `text_tests` (10),
 `wav_tests` (5), `transcribe_tests` (11), `main_tests` (8 incl. C layout
 sizes 32/56/152 + transcribe params 32/24/144/24), `tap_tests` (13),
 `hud_state_tests` (13), `session_tests` (13, incl. cadence decisions),
-`seam_tests` (2, PR4b), `menu_tests` (6). Total 98 picked.
+`seam_tests` (2, PR4b), `menu_tests` (9). Total 101 picked (98 + PR7 menu truncation/enabled/sounds).
 
 ## Seams
 
@@ -59,10 +59,14 @@ sizes 32/56/152 + transcribe params 32/24/144/24), `tap_tests` (13),
   is needed (Candidate A moot; C moot). The REAL dead-path bugs were:
   (1) `vox_tap_event` took `(ev*)` only — state never reached Blood, so
   the export always returned pass; fixed to `(state, ev)` routed to
-  `hook_tap_core` (Env-free core; exports cannot carry Env/Fs needs —
+  `hook_tap_core` (Env-free core for the tap thread; exports CAN carry Env/Fs via Host — PR7 probe7 —
   probe3b: `std.sys.Env` in a fork = `worker_violation`, Fs is fine, so
   history paths are precomputed parent-side via
-  `append_history_precomputed`). (2) `hook_hud_tick` discarded the
+  `append_history_precomputed`). PR7 refined this: the fork restriction
+  does NOT apply to `@export`s — probe7 shows an export providing
+  `std.sys.Host` reads/writes real Env/Fs from any thread (menu
+  handlers now persist inline; the worker-fork path keeps the
+  precomputed-paths shape). (2) `hook_hud_tick` discarded the
   stepped springs (`let _ = snap`); now writes all fields back.
   (3) `worker_loop` was never forked; `main` now forks `worker_body`
   (single fork level) BEFORE blocking `vox_app_run` (probe3-verified:
@@ -118,16 +122,39 @@ sizes 32/56/152 + transcribe params 32/24/144/24), `tap_tests` (13),
    `transcribe_run` itself now binds `@ptr [f32]` (bare `[f32]` shifts
    args: C saw pcm=24000 — the bench SIGSEGV at 0x5dc0; fixed, bench
    raw/final byte-equal to baseline ×3).
-3. **Menu bar / toggles (FIXED, PR5)**: status item created at
-   `vox_app_run` iff `show_menu_bar` (vox.mm:2117-2119; runtime flips
-   need relaunch, upstream-parity). Blood `menu_state` decides items;
-   shim renders (`vox_menu_set_items`). Toggle/copy/quit call Blood
-   `@export`s (`vox_on_menu_toggle/copy/quit`). REMAINS: toggle
-   persistence from the live export seam (exports cannot carry
-   Env/Fs — `hook_menu_toggle` persists, the live export flips +
-   re-renders in-box); Open-config/Reload items render disabled
-   (no export bound); icon active/ready state is not driven from
-   Blood yet (launch-ready icon only).
+3. **Menu bar / toggles / open / reload / icons (FIXED, PR5 basics +
+   PR7 completion)**: status item created at `vox_app_run` iff
+   `show_menu_bar` (vox.mm:2117-2119; runtime flips need relaunch,
+   upstream-parity). Blood `menu_state` decides items (incl. enabled
+   flags: header disabled, all actionable enabled); shim renders
+   (`vox_menu_set_items`). Toggle/copy/quit/open/reload call Blood
+   `@export`s. PR7 probe7 (`/tmp/bloodprobe7`, blood-0.0.26): an
+   `@export` providing `std.sys.Host` persists to REAL disk (`main
+   rc=21 / thread rc=22`, file contained the fake HOME) from a fresh
+   pthread — the PR5 "exports cannot carry Env/Fs" claim was a
+   fork-context finding (`worker_violation`), not an export one. So
+   live handlers run synchronously like upstream main-thread code:
+   flip -> `save_config_toggles` -> rebuild (Sounds skips the engine
+   update upstream, vox.mm:2683-2688; Blood's boxed cfg is re-claimed
+   fresh per worker job/live snapshot, mirroring
+   `VoxEngine::update_config` under `cfg_mu`, vox.mm:674-677);
+   reload = `load_config` fresh + swap + rebuild, no save; open =
+   Blood `config_file_path()` -> shim `vox_open_config` NSWorkspace
+   (vox.mm:2705-2709). A contended (Busy) claim enqueues into a
+   bounded 16-slot shim ring with a drop counter instead of
+   vanishing. Icons driven from Blood at every upstream call site
+   (launch NO/NO 2289, engine-ready NO/YES 2221, begin YES/YES 2558,
+   hide/copied NO/session 2451/2472) via `vox_set_icon`; fallback
+   titles ●/V stay shim-side. Proof: `--menu-probe2` (real shim
+   selector dispatch, no AX): `menu_probe2 icons=0/2/3/2
+   enabled_open=1 enabled_reload=1 toggle_rc=0 disk_minp=false
+   box_minp=false box_lower_before=true open_rc=0 open_result=2
+   reload_rc=0 box_minp_after=false box_lower_after=false` rc0
+   (open_result=2 = path valid without a running NSApp; live app
+   returns 1). History truncation now mirrors
+   `rangeOfComposedCharacterSequenceAtIndex:54` exactly (UTF-16
+   units, grapheme-cluster cut) — ObjC oracle + unit tests (see
+   Follow-ups). Remaining: real AX-menu keypress E2E (trusted run).
 4. **Live transcript cadence (FIXED, PR5)**: `cadence_decide` mirrors
    vox.mm:812-863 exactly (tables + kill 60s/12s + early/idle prewarm
    + wait arithmetic, unit-tested); the worker periodic branch runs
@@ -177,12 +204,20 @@ headless-dependent: BLOCKED-mic -1 when the audio XPC wedges.)
 
 - Live tap/HUD end-to-end verification with Accessibility + mic grants
   (trusted run; seam itself is probe2+seam_tests proven).
-- Live-export toggle persistence (needs an Env/Fs-capable seam or a
-  Blood-owned worker drain for menu actions; pure path proven).
-- Icon active/ready updates from Blood (vox.mm:2293-2307 states).
-- Open-config/Reload menu actions (same Env/Fs seam).
-- Title truncation is byte-based (54 B + ellipsis); upstream cuts at
-  composed-character boundaries (vox.mm:2742-2747).
+- Real AX menu keypress E2E (click/keypress in the live status menu
+  under Accessibility trust): the shim selector -> Blood export chain
+  is proven offscreen by `--menu-probe2`; an actual trusted click is
+  the last mile, same gate as the live tap.
+- (FIXED PR7) Live-export toggle persistence, icon active/ready from
+  Blood, Open/Reload actions, composed-char truncation. Truncation
+  oracle (`/tmp/oracle7/trunc.m`, compiled ObjC, upstream algo):
+  `ascii60 utf16len=60 rangeLoc=54 outUtf8Bytes=57`,
+  `flag30 utf16len=120 rangeLoc=52 outUtf8Bytes=107`,
+  `zwj_family20 utf16len=160 rangeLoc=48 outUtf8Bytes=111`,
+  `combining_e30 utf16len=60 rangeLoc=54 outUtf8Bytes=84`,
+  `skintone30 rangeLoc=52`, `emoji30 rangeLoc=54`,
+  `straddle rangeLoc=53`, `giantcluster rangeLoc=0 out=[…]` —
+  `menu_tests` parity test asserts identical UTF-8 lengths for all.
 - HUD CT measurement parity is shim-side by construction; if Blood-side
   measurement is ever required, port `CTFramesetterSuggestFrameSize`
   inputs (15 pt medium, 496 pt measure) into hud_state.
