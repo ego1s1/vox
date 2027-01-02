@@ -55,3 +55,96 @@ pub fn vlog_line(msg: str) -> str needs { std.sys.Clock } {
     let off = std.sys.Clock.zone_offset(ts) catch { std.sys.IoError { .. } => 0i64 }
     format_vlog_line(ts.ns, off, msg.clone())
 }
+
+// Persistent verbose logging (2026-12-29 crash, vox-2026-12-29-131740.ips):
+// every vlog line also lands in ~/.local/share/vox/vox.log so a GUI crash
+// keeps its last-checkpoint trail (stderr is lost for a launched .app).
+// Error cases handled here: HOME unset/expand fails -> config path as-is;
+// file open/write failure -> swallowed (logging must never crash/fail a
+// caller); oversize msg -> truncated so a garbage huge string cannot
+// wedge the logger. Appends are open/write/close per line (no shared fd),
+// safe from main/worker/tap threads.
+
+// Cap applied before formatting so a garbage huge string cannot wedge
+// the logger (or the tap thread). Pure helper, unit-tested.
+pub fn trunc_msg(msg: str) -> str {
+    if msg.len() <= 4000u64 {
+        return msg.clone()
+    }
+    let out = msg[0u64..3990u64].clone()
+    out.push("…[trunc]")
+    out
+}
+
+pub fn log_file_path() -> str needs { std.sys.Env } {
+    vox.config.expand_tilde("~/.local/share/vox/vox.log")
+}
+
+pub fn log_dir_path() -> str needs { std.sys.Env } {
+    vox.config.expand_tilde("~/.local/share/vox")
+}
+
+pub fn verbose_enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("VOX_VERBOSE")
+    if v is .Some(s) {
+        return s == "1"
+    }
+    false
+}
+
+// Stderr twin of the shim vlog() line: always write (parity with the
+// pre-logging behavior; bench paths simply never call this).
+pub fn log_line(msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = vlog_line(trunc_msg(msg.clone()))
+    let _w = try std.sys.Stdio.write_err_bytes(line.clone())
+    let _ = _w
+}
+
+// Stderr + persistent file append. Mirrors history.append_history_line's
+// exact idiom (open Append + write_all + close_quiet, dir mode 448).
+// File failure is swallowed: the caller must never fail because logging did.
+pub fn log_line_file(msg: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let safe = trunc_msg(msg.clone())
+    let line = vlog_line(safe.clone())
+    let _w = try std.sys.Stdio.write_err_bytes(line.clone())
+    let _ = _w
+    let dir = log_dir_path()
+    let _r = try std.sys.Fs.make_dir_all(dir)
+    let _ = _r
+    let path = log_file_path()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _m = try std.sys.set_file_mode(fd, 384u32)
+    let _ = _m
+    let wr = try std.sys.Fs.write_all(fd, line.clone())
+    let _ = wr
+}
+
+// Fork-safe variant for the engine worker: paths precomputed by the
+// caller on the parent thread (Env is a worker_violation in forks,
+// same rule as history.append_history_precomputed). Dir creation also
+// happens parent-side (main GUI entry), so this only appends.
+pub fn log_line_file_precomputed(msg: str, dir: str, path: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let safe = trunc_msg(msg.clone())
+    let line = vlog_line(safe.clone())
+    let _w = try std.sys.Stdio.write_err_bytes(line.clone())
+    let _ = _w
+    let _r2 = try std.sys.Fs.make_dir_all(dir.clone())
+    let _ = _r2
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _m = try std.sys.set_file_mode(fd, 384u32)
+    let _ = _m
+    let wr = try std.sys.Fs.write_all(fd, line.clone())
+    let _ = wr
+}
+
+// High-frequency checkpoints (tap events, live snapshots, cadence waits):
+// no-op unless VOX_VERBOSE=1. Env is read per call (cheap getenv); the
+// worker-fork path uses log_line_file_precomputed directly instead.
+pub fn vlog_verbose(msg: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if !verbose_enabled() {
+        return
+    }
+    log_line_file(msg.clone())
+}

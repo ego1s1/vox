@@ -101,6 +101,19 @@ void vlog(const char * fmt, ...) {
     va_end(ap);
     std::fprintf(stderr, "vox-shim: %s\n", buf);
     std::fflush(stderr);
+    // Persistent tail (2026-12-29 crash logging): mirror to
+    // ~/.local/share/vox/vox.log. HOME unset or open fails -> stderr
+    // only (error case 7: logging must never crash the caller).
+    // Per-line fopen/fclose: no shared fd, safe across threads.
+    const char * home = std::getenv("HOME");
+    if (home && home[0]) {
+        char path[1024];
+        std::snprintf(path, sizeof(path), "%s/.local/share/vox/vox.log", home);
+        if (FILE * f = std::fopen(path, "a")) {
+            std::fprintf(f, "vox-shim: %s\n", buf);
+            std::fclose(f);
+        }
+    }
 }
 
 std::string ns_to_std(NSString * s) {
@@ -803,6 +816,13 @@ CFMachPortRef g_event_tap_port = nullptr;
 static CFRunLoopSourceRef g_tap_source = nullptr;
 static uint64_t g_tap_state = 0;
 
+// Pre-app-run icon state (2026-12-29 crashfix): Blood calls vox_set_icon
+// BEFORE vox_app_run (engine-ready bit), when no controller exists yet.
+// setupStatusItem reads this so launch does not clobber engine-ready
+// back to NO/NO (the ellipsis.circle-at-launch bug). Defined above the
+// controller interface; vox_set_icon below writes it.
+static int32_t g_icon_probe_state = -1;
+
 static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef event, void * refcon) {
     uint64_t state = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(refcon));
 
@@ -824,7 +844,12 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
 
     // Never react to our own synthetic Cmd+V (forwarded with tagged=1 so
     // Blood can ignore too, but we do not swallow: upstream passes through).
+    vlog("tap_cb entry type=%u keycode=%lld flags=%llu tagged=%d",
+         static_cast<unsigned>(type), static_cast<long long>(ev.keycode),
+         static_cast<unsigned long long>(ev.flags), static_cast<int>(ev.tagged));
     int32_t act = vox_tap_event(state, &ev);
+    vlog("tap_cb act=%d type=%u keycode=%lld", act, static_cast<unsigned>(type),
+         static_cast<long long>(ev.keycode));
     if (act == 1) {
         return nullptr;
     }
@@ -842,7 +867,10 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     if (!ev) {
         return 0;
     }
+    vlog("tap_trampoline_for_test entry type=%u keycode=%lld", ev->type,
+         static_cast<long long>(ev->keycode));
     int32_t act = vox_tap_event(state, ev);
+    vlog("tap_trampoline_for_test act=%d", act);
     if (act == 2) {
         (void) vox_on_paste_last(state);
     }
@@ -868,6 +896,9 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
     BOOL               _showMenuBar;
     BOOL               _iconActive;
     BOOL               _iconReady;
+    NSTimer *          _permTimer;
+    int                _lastStatusPacked;
+    int                _permTicks;
 }
 - (void)installEventTap;
 - (void)setupHudPanel;
@@ -879,12 +910,18 @@ extern "C" int32_t vox_tap_trampoline_for_test(VoxTapEvent * ev, uint64_t state)
 - (void)ensureHudTimerRunning;
 - (void)setupStatusItem;
 - (void)setIconActive:(BOOL)active ready:(BOOL)ready;
+- (void)notifyStatusChanged;
+- (int)statusPacked;
 - (void)onMenuToggle:(NSMenuItem *)sender;
 - (void)onMenuCopy:(NSMenuItem *)sender;
 - (void)onMenuQuit:(NSMenuItem *)sender;
 - (void)onMenuStub:(NSMenuItem *)sender;
 - (void)onMenuOpen:(NSMenuItem *)sender;
 - (void)onMenuReload:(NSMenuItem *)sender;
+- (void)onMenuPermissions:(NSMenuItem *)sender;
+- (void)onMenuCopyDiag:(NSMenuItem *)sender;
+- (void)onMenuRevealLog:(NSMenuItem *)sender;
+- (void)onMenuRetryTap:(NSMenuItem *)sender;
 @end
 
 static void vox_menu_ring_drain(uint64_t state);
@@ -901,28 +938,57 @@ static void vox_menu_ring_push(int32_t kind, int32_t id);
     // Status item only when Blood passed show_menu_bar (vox.mm:2117-2119).
     if (_showMenuBar) {
         [self setupStatusItem];
+        // FIRST menu push at launch (2026-12-29 crashfix): nothing in
+        // the old shim ever assigned _statusItem.menu before a user
+        // action rebuilt it, so the status item had NO menu at all.
+        // vox_on_status_changed rebuilds from live probes + pushes.
+        [self notifyStatusChanged];
+        _lastStatusPacked = [self statusPacked];
     }
 
     // Mic permission prompt mirrors upstream ensurePermissionsAndTap
     // (vox.mm:2475-2478): ask once when undetermined, never block.
+    // Completion refreshes the menu so a grant/deny shows immediately.
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined) {
-        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL) {}];
+        __weak VoxController * weakMic = self;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            vlog("mic requestAccess done granted=%d status=%ld", granted ? 1 : 0,
+                 static_cast<long>([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]));
+            VoxController * s = weakMic;
+            if (s && s->_statusItem) {
+                [s notifyStatusChanged];
+            }
+        }];
     }
     NSDictionary * opts = @{(__bridge id) kAXTrustedCheckOptionPrompt : @YES};
     if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) opts)) {
         vlog("waiting for Accessibility permission (tap deferred; polling)");
+        // REPEATING 1s poll, packed-status compare ONLY (crashfix):
+        // cheap + idempotent — no menu rebuild per tick, no log per
+        // tick. It notifies Blood solely when the packed ax/mic/tap
+        // status changes. Tap (re)install is MANUAL-only (the menu's
+        // "Retry Fn tap" item) — never auto-spam CGEventTapCreate
+        // from a timer. Invalidated only in applicationWillTerminate;
+        // the block captures weakSelf (no retain cycle).
+        // MAIN-QUEUE invariant: NSTimer on the main run loop; all
+        // NSStatusItem/NSMenu mutation stays on the main queue.
         __weak VoxController * weakSelf = self;
-        [NSTimer scheduledTimerWithTimeInterval:1.0
-                                         repeats:YES
-                                           block:^(NSTimer * t) {
-                                               if (AXIsProcessTrusted()) {
-                                                   [t invalidate];
-                                                   VoxController * s = weakSelf;
-                                                   if (s) {
-                                                       [s installEventTap];
-                                                   }
-                                               }
-                                           }];
+        _permTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                     repeats:YES
+                                                       block:^(NSTimer * t) {
+                                                           (void) t;
+                                                           VoxController * s = weakSelf;
+                                                           if (!s) {
+                                                               return;
+                                                           }
+                                                           int packed = [s statusPacked];
+                                                           if (packed != s->_lastStatusPacked) {
+                                                               s->_lastStatusPacked = packed;
+                                                               if (s->_statusItem) {
+                                                                   [s notifyStatusChanged];
+                                                               }
+                                                           }
+                                                       }];
         return;
     }
     [self installEventTap];
@@ -930,6 +996,10 @@ static void vox_menu_ring_push(int32_t kind, int32_t id);
 
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void) note;
+    if (_permTimer) {
+        [_permTimer invalidate];
+        _permTimer = nil;
+    }
     if (_hudLink) {
         [_hudLink invalidate];
         _hudLink = nil;
@@ -969,6 +1039,11 @@ static void vox_menu_ring_push(int32_t kind, int32_t id);
     CGEventTapEnable(g_event_tap_port, true);
     g_tap_state = _state;
     vlog("tap installed (state=%llu)", static_cast<unsigned long long>(_state));
+    // Crashfix: a successful install flips the Fn-tap status line; push
+    // a rebuilt diagnostic menu so the user sees "listening" at once.
+    if (_statusItem) {
+        [self notifyStatusChanged];
+    }
 }
 
 - (NSPanel *)createHudPanelWithFrame:(NSRect)frame {
@@ -1100,7 +1175,15 @@ static void vox_menu_ring_push(int32_t kind, int32_t id);
         return;
     }
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    [self setIconActive:NO ready:NO];
+    // Crashfix: preserve a pre-app-run vox_set_icon (Blood marks engine
+    // readiness before vox_app_run). The old NO/NO here clobbered the
+    // ready bit back to ellipsis.circle at every launch.
+    if (g_icon_probe_state >= 0) {
+        [self setIconActive:(g_icon_probe_state & 1) ? YES : NO
+                      ready:(g_icon_probe_state & 2) ? YES : NO];
+    } else {
+        [self setIconActive:NO ready:NO];
+    }
 }
 
 - (void)setIconActive:(BOOL)active ready:(BOOL)ready {
@@ -1160,6 +1243,61 @@ static void vox_menu_ring_push(int32_t kind, int32_t id);
     (void) vox_on_menu_reload(_state);
     // Claim succeeded: replay any Busy-queued actions in order.
     vox_menu_ring_drain(_state);
+}
+
+// ---- Diagnostics fix actions (2026-12-29 crashfix) ----
+// Packed ax/mic/tap status for change detection: bit0 ax,
+// bits1-2 mic (2 bits), bit3 tap.
+- (int)statusPacked {
+    int mic = vox_mic_status();
+    return (vox_ax_trusted() ? 1 : 0) | (((mic < 0 ? 0 : mic) & 3) << 1) |
+           (vox_tap_installed() ? 8 : 0);
+}
+
+// Rebuild + push the diagnostic menu from live probes (Blood-side
+// vox_on_status_changed). Only meaningful with a status item.
+// MAIN-QUEUE invariant: callers are launch/timer/menu actions on the
+// main run loop; vox_menu_set_items itself hops when called off-main.
+- (void)notifyStatusChanged {
+    if (!_statusItem) {
+        return;
+    }
+    int32_t rc = vox_on_status_changed(_state);
+    vlog("notify_status_changed rc=%d", rc);
+}
+
+- (void)onMenuPermissions:(NSMenuItem *)sender {
+    int32_t which = static_cast<int32_t>([sender tag]);
+    int32_t rc    = vox_on_menu_permissions(_state, which);
+    if (rc == 3) {
+        vox_menu_ring_push(7, which);
+    }
+}
+
+- (void)onMenuCopyDiag:(NSMenuItem *)sender {
+    (void) sender;
+    int32_t rc = vox_on_menu_copy_diag(_state);
+    if (rc == 3) {
+        vox_menu_ring_push(8, -1);
+    }
+}
+
+- (void)onMenuRevealLog:(NSMenuItem *)sender {
+    (void) sender;
+    int32_t rc = vox_on_menu_reveal_log(_state);
+    if (rc == 3) {
+        vox_menu_ring_push(9, -1);
+    }
+}
+
+- (void)onMenuRetryTap:(NSMenuItem *)sender {
+    (void) sender;
+    int32_t rc = vox_on_menu_retry_tap(_state);
+    if (rc == 3) {
+        vox_menu_ring_push(10, -1);
+    } else if (rc == 0) {
+        vox_menu_ring_drain(_state);
+    }
 }
 
 @end
@@ -1281,6 +1419,7 @@ bool vox_audio_start(uint32_t sid, const char * mic_uid) {
 }
 
 bool vox_audio_start_async(uint32_t sid, const char * mic_uid) {
+    vlog("audio_start_async sid=%u", sid);
     std::string uid = mic_uid ? mic_uid : "";
     dispatch_async(vox_audio_queue(), ^{
         (void)g_recorder.start(uid, sid);
@@ -1293,7 +1432,10 @@ uint64_t vox_audio_pcm_len(void) {
 }
 
 uint64_t vox_audio_pcm_copy(float * out, uint64_t cap) {
-    return static_cast<uint64_t>(g_recorder.pcm_copy(out, static_cast<size_t>(cap)));
+    uint64_t n = static_cast<uint64_t>(g_recorder.pcm_copy(out, static_cast<size_t>(cap)));
+    vlog("audio_pcm_copy cap=%llu copied=%llu", static_cast<unsigned long long>(cap),
+         static_cast<unsigned long long>(n));
+    return n;
 }
 
 void vox_audio_levels(float * bands9, float * level) {
@@ -1301,6 +1443,7 @@ void vox_audio_levels(float * bands9, float * level) {
 }
 
 uint64_t vox_audio_stop(uint32_t sid) {
+    vlog("audio_stop begin sid=%u", sid);
     // Bounded stop: the serial audio queue can be wedged inside
     // AudioQueueStart awaiting an XPC reply (headless hosts; sample-
     // verified mach_msg park). dispatch_sync behind it never returns.
@@ -1335,6 +1478,7 @@ uint64_t vox_audio_stop(uint32_t sid) {
     if (st->done.load(std::memory_order_acquire)) {
         uint64_t n = st->n;
         delete st;
+        vlog("audio_stop done sid=%u n=%llu", sid, static_cast<unsigned long long>(n));
         return n;
     }
     vlog("audio_stop TIMEOUT sid=%u after 3000ms (queue wedged; returning cached len)", sid);
@@ -1346,6 +1490,9 @@ uint64_t vox_audio_stop(uint32_t sid) {
 
 bool vox_audio_snapshot(uint32_t sid, uint64_t last_snap, uint64_t min_delta,
                         float * out, uint64_t cap, uint64_t * out_voice, uint64_t * out_len) {
+    vlog("audio_snapshot begin sid=%u last_snap=%llu min_delta=%llu cap=%llu", sid,
+         static_cast<unsigned long long>(last_snap), static_cast<unsigned long long>(min_delta),
+         static_cast<unsigned long long>(cap));
     size_t voice = 0;
     size_t len   = 0;
     bool ok      = g_recorder.snapshot_copy(sid, static_cast<size_t>(last_snap),
@@ -1357,6 +1504,8 @@ bool vox_audio_snapshot(uint32_t sid, uint64_t last_snap, uint64_t min_delta,
     if (out_len) {
         *out_len = static_cast<uint64_t>(len);
     }
+    vlog("audio_snapshot done ok=%d voice=%llu len=%llu", ok ? 1 : 0,
+         static_cast<unsigned long long>(voice), static_cast<unsigned long long>(len));
     return ok;
 }
 
@@ -1428,6 +1577,7 @@ int32_t vox_detect_target(char * buf, uint64_t cap) {
 }
 
 bool vox_deliver_text(const char * text, int32_t target) {
+    vlog("deliver_text len=%llu target=%d", text ? static_cast<unsigned long long>(std::strlen(text)) : 0ULL, target);
     if (!text || !text[0]) {
         return false;
     }
@@ -1599,6 +1749,8 @@ void vox_hud_hide(void) {
 }
 
 void vox_hud_set_text(const char * text) {
+    vlog("hud_set_text len=%llu %.80s", text ? static_cast<unsigned long long>(std::strlen(text)) : 0ULL,
+         text ? text : "");
     if (!g_controller) {
         return;
     }
@@ -1646,6 +1798,7 @@ std::vector<const char *> g_vocab_ptrs;
 }  // namespace
 
 const char ** vox_vocab_begin(const char * blob, int32_t len) {
+    vlog("vocab_begin len=%d", len);
     g_vocab_words.clear();
     g_vocab_ptrs.clear();
     if (len <= 0 || !blob) {
@@ -1707,6 +1860,14 @@ static int32_t render_menu_items(NSMenu * menu, const VoxMenuItem * items, int32
             sel = @selector(onMenuOpen:);
         } else if (it.kind == 4) {
             sel = @selector(onMenuReload:);
+        } else if (it.kind == 7) {
+            sel = @selector(onMenuPermissions:);
+        } else if (it.kind == 8) {
+            sel = @selector(onMenuCopyDiag:);
+        } else if (it.kind == 9) {
+            sel = @selector(onMenuRevealLog:);
+        } else if (it.kind == 10) {
+            sel = @selector(onMenuRetryTap:);
         }
         NSMenuItem * mi = [[NSMenuItem alloc] initWithTitle:title action:sel keyEquivalent:(it.kind == 5 ? @"q" : @"")];
         if (target) {
@@ -1744,6 +1905,7 @@ int32_t vox_menu_set_items(const VoxMenuItem * items, int32_t n) {
         // Refresh icon from the last setIconActive state (ready until an
         // explicit active=true arrives; hud begin/end drive this in the
         // live app via vox_hud_show paths — keep menu rebuild icon-neutral).
+        vlog("menu set_items rendered=%d", c);
         return c;
     }
     __block int32_t c = -1;
@@ -1755,6 +1917,7 @@ int32_t vox_menu_set_items(const VoxMenuItem * items, int32_t n) {
         NSMenu * menu = [[NSMenu alloc] init];
         c             = render_menu_items(menu, items, n, g_controller);
         g_controller->_statusItem.menu = menu;
+        vlog("menu set_items rendered=%d", c);
     });
     return c;
 }
@@ -1770,7 +1933,6 @@ int32_t vox_menu_probe_render(const VoxMenuItem * items, int32_t n) {
 
 // ---- PR7: Blood-driven icon + open + action seams ----
 
-static int32_t g_icon_probe_state = -1;
 static int32_t g_last_open_result = -1;  // packed last request (probe)
 
 void vox_set_icon(bool active, bool ready) {
@@ -1835,6 +1997,93 @@ void vox_menu_probe_enabled(int32_t * open_enabled, int32_t * reload_enabled) {
 
 int32_t vox_last_open_result(void) { return g_last_open_result; }
 
+// ---- Live permission/tap/bundle probes (2026-12-29 crashfix) ----
+// Callable from any thread without a running NSApplication (probes run
+// app-less). vox_ax_trusted is the NO-PROMPT variant only —
+// AXIsProcessTrustedWithOptions(.., prompt=YES) must never run here or
+// the poll would spam the system prompt every second.
+bool vox_ax_trusted(void) { return AXIsProcessTrusted(); }
+
+int32_t vox_mic_status(void) {
+    switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+        case AVAuthorizationStatusNotDetermined: return 0;
+        case AVAuthorizationStatusRestricted:    return 1;
+        case AVAuthorizationStatusDenied:        return 2;
+        case AVAuthorizationStatusAuthorized:    return 3;
+        default:                                 return -1;
+    }
+}
+
+bool vox_tap_installed(void) { return g_event_tap_port != nullptr; }
+
+const char * vox_bundle_path(void) {
+    static std::string cached;
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        NSString * p = [[NSBundle mainBundle] bundlePath];
+        cached = ns_to_std(p);
+    });
+    return cached.empty() ? "" : cached.c_str();
+}
+
+static int32_t g_last_perm_result = -1;
+static int32_t g_last_reveal_result = -1;
+
+int32_t vox_open_permissions_screen(int32_t which) {
+    const char * url = (which == 1)
+        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        : "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    // Probe-safe like vox_open_config: without a live app (no
+    // g_controller) the URL cannot open; report 2 = valid, app-less.
+    if (!g_controller) {
+        g_last_perm_result = 2;
+        vlog("open_permissions_screen which=%d result=2 (no app; probe)", which);
+        return g_last_perm_result;
+    }
+    __block int32_t opened = 0;
+    // MAIN-QUEUE invariant: NSWorkspace open hops to the main queue
+    // (dispatch_sync) exactly like vox_open_config. Accessory app:
+    // after openURL we deliberately do NOT activate ourselves —
+    // System Settings fronts itself.
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSURL * u = [NSURL URLWithString:@(url)];
+        if (u) {
+            opened = [[NSWorkspace sharedWorkspace] openURL:u] ? 1 : 0;
+        }
+    });
+    g_last_perm_result = opened;
+    vlog("open_permissions_screen which=%d result=%d", which, opened);
+    return opened;
+}
+
+int32_t vox_last_perm_result(void) { return g_last_perm_result; }
+
+int32_t vox_reveal_in_finder(const char * path) {
+    if (!path || !path[0]) {
+        g_last_reveal_result = 0;
+        vlog("reveal_in_finder failed (empty path)");
+        return 0;
+    }
+    if (!g_controller) {
+        g_last_reveal_result = 2;
+        vlog("reveal_in_finder path=%s result=2 (no app; probe)", path);
+        return g_last_reveal_result;
+    }
+    __block int32_t done = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSURL * u = [NSURL fileURLWithPath:@(path)];
+        if (u) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
+            done = 1;
+        }
+    });
+    g_last_reveal_result = done;
+    vlog("reveal_in_finder path=%s result=%d", path, done);
+    return done;
+}
+
+int32_t vox_last_reveal_result(void) { return g_last_reveal_result; }
+
 int32_t vox_menu_drops(void) {
     // Packed: dropped[0..16) | enqueued[16..24) | drained[24..32).
     return (g_menu_ring_dropped & 0xFFFF) | ((g_menu_ring_enqueued & 0xFF) << 16) |
@@ -1857,6 +2106,36 @@ static int32_t vox_menu_dispatch(uint64_t state, int32_t kind, int32_t id) {
         int32_t rc = vox_on_menu_toggle(state, id);
         if (rc == 3) {
             vox_menu_ring_push(2, id);
+        } else if (rc == 0) {
+            vox_menu_ring_drain(state);
+        }
+        return rc;
+    }
+    if (kind == 7) {
+        int32_t rc = vox_on_menu_permissions(state, id);
+        if (rc == 3) {
+            vox_menu_ring_push(7, id);
+        }
+        return rc;
+    }
+    if (kind == 8) {
+        int32_t rc = vox_on_menu_copy_diag(state);
+        if (rc == 3) {
+            vox_menu_ring_push(8, -1);
+        }
+        return rc;
+    }
+    if (kind == 9) {
+        int32_t rc = vox_on_menu_reveal_log(state);
+        if (rc == 3) {
+            vox_menu_ring_push(9, -1);
+        }
+        return rc;
+    }
+    if (kind == 10) {
+        int32_t rc = vox_on_menu_retry_tap(state);
+        if (rc == 3) {
+            vox_menu_ring_push(10, -1);
         } else if (rc == 0) {
             vox_menu_ring_drain(state);
         }
@@ -1897,6 +2176,14 @@ int32_t vox_menu_action_for_test(int32_t kind, int32_t id, int32_t on, uint64_t 
             probe_item.action = @selector(onMenuReload:);
         } else if (kind == 2) {
             probe_item.action = @selector(onMenuToggle:);
+        } else if (kind == 7) {
+            probe_item.action = @selector(onMenuPermissions:);
+        } else if (kind == 8) {
+            probe_item.action = @selector(onMenuCopyDiag:);
+        } else if (kind == 9) {
+            probe_item.action = @selector(onMenuRevealLog:);
+        } else if (kind == 10) {
+            probe_item.action = @selector(onMenuRetryTap:);
         } else {
             return -100;
         }

@@ -199,3 +199,117 @@ test "menu open reload enabled in state list" {
     assert item_at(items.clone(), 11).enabled == true
     assert item_at(items.clone(), 2).enabled == true
 }
+
+fn count_kind(items: Vec<vox.menu.MenuItem>, kind: i32) -> u64 {
+    let n: u64 = 0u64
+    for it in items {
+        if it.kind == kind {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// (a) Denied-everything diagnostic menu: exact header, status lines in
+// order, fix items present (kind7 ids 0/1, kind8, kind9), NO retry
+// (AX not trusted), quit last.
+test "menu diag denied everything" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let diag = vox.menu.Diag { ax_trusted: false, mic_status: 2, tap_installed: false, engine_ready: true, engine_failed: false, show_details: true }
+    let items = vox.menu.menu_state_ex(cfg, [], 0, 0, diag)
+    // header, sep, 4 status, sep, 5 toggles, sep, perm0, perm1, copy,
+    // reveal, open, reload, sep, quit = 21
+    assert items.len() == 21u64
+    assert item_at(items.clone(), 0).title == "Vox — Waiting for Accessibility…"
+    assert item_at(items.clone(), 2).title == "Accessibility: not granted — Fn won't work"
+    assert item_at(items.clone(), 2).kind == 0
+    assert item_at(items.clone(), 2).enabled == false
+    assert item_at(items.clone(), 3).title == "Microphone: denied — enable in Settings"
+    assert item_at(items.clone(), 4).title == "Engine: ready ✓"
+    assert item_at(items.clone(), 5).title == "Fn tap: waiting for Accessibility"
+    assert item_at(items.clone(), 6).kind == 6
+    assert item_at(items.clone(), 13).kind == 7
+    assert item_at(items.clone(), 13).id == 0
+    assert item_at(items.clone(), 13).enabled == true
+    assert item_at(items.clone(), 14).kind == 7
+    assert item_at(items.clone(), 14).id == 1
+    assert item_at(items.clone(), 14).enabled == true
+    assert item_at(items.clone(), 15).kind == 8
+    assert item_at(items.clone(), 16).kind == 9
+    assert count_kind(items.clone(), 10) == 0u64
+    assert item_at(items.clone(), 20).title == "Quit Vox"
+    assert item_at(items.clone(), 20).kind == 5
+}
+
+// (b) AX trusted + tap missing: Retry Fn tap (kind 10) present.
+test "menu diag retry tap present when ax granted tap missing" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let diag = vox.menu.Diag { ax_trusted: true, mic_status: 3, tap_installed: false, engine_ready: true, engine_failed: false, show_details: true }
+    let items = vox.menu.menu_state_ex(cfg, [], 0, 0, diag)
+    assert item_at(items.clone(), 0).title == "Vox — Fn tap not installed (see menu)"
+    assert item_at(items.clone(), 5).title == "Fn tap: not installed"
+    assert count_kind(items.clone(), 10) == 1u64
+    assert count_kind(items.clone(), 7) == 2u64
+}
+
+// (c) Engine failed: failed header + engine status line.
+test "menu diag engine failed header" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let diag = vox.menu.Diag { ax_trusted: true, mic_status: 3, tap_installed: true, engine_ready: false, engine_failed: true, show_details: true }
+    let items = vox.menu.menu_state_ex(cfg, [], 0, 0, diag)
+    assert item_at(items.clone(), 0).title == "Vox — Model failed to load (see vox.log)"
+    assert item_at(items.clone(), 4).title == "Engine: failed to load — see vox.log"
+}
+
+// (d) All-good: Ready header path, no retry, granted status lines.
+test "menu diag all good ready" {
+    let cfg = cfg_with(true, true, true, true, true)
+    let diag = vox.menu.Diag { ax_trusted: true, mic_status: 3, tap_installed: true, engine_ready: true, engine_failed: false, show_details: true }
+    let items = vox.menu.menu_state_ex(cfg, [], 0, 0, diag)
+    assert items.len() == 21u64
+    assert item_at(items.clone(), 0).title == "Vox — Ready (hold Fn)"
+    assert item_at(items.clone(), 2).title == "Accessibility: granted ✓"
+    assert item_at(items.clone(), 3).title == "Microphone: granted ✓"
+    assert item_at(items.clone(), 4).title == "Engine: ready ✓"
+    assert item_at(items.clone(), 5).title == "Fn tap: listening ✓"
+    assert count_kind(items.clone(), 10) == 0u64
+    let last = vox.menu.menu_state_ex(cfg.clone(), [], 42, 99, diag)
+    assert item_at(last, 0).title == "Vox — Ready (last: 42ms infer / 99ms total)"
+}
+
+// (e) diagnostics_text: bundle path, AX fix text, log path substrings.
+test "menu diagnostics text substrings" {
+    let diag = vox.menu.Diag { ax_trusted: false, mic_status: 2, tap_installed: false, engine_ready: true, engine_failed: false, show_details: true }
+    let t = vox.menu.diagnostics_text(diag, "/Apps/VoxBlood.app", "/home/u/.local/share/vox/vox.log", "/home/u/.config/vox/config.json", "/m.gguf")
+    assert t.contains("VoxBlood diagnostics")
+    assert t.contains("/Apps/VoxBlood.app")
+    assert t.contains("Fn won't work")
+    assert t.contains("Fix Accessibility")
+    assert t.contains("Fix Microphone")
+    assert t.contains("Log: /home/u/.local/share/vox/vox.log")
+    assert t.contains("Config: /home/u/.config/vox/config.json")
+    assert !t.contains("Fix engine")
+    assert !t.contains("Fix tap")
+    let diag2 = vox.menu.Diag { ax_trusted: true, mic_status: 3, tap_installed: false, engine_ready: false, engine_failed: true, show_details: true }
+    let t2 = vox.menu.diagnostics_text(diag2, "/b.app", "/l.log", "/c.json", "/m.gguf")
+    assert t2.contains("Fix engine")
+    assert t2.contains("Fix tap")
+    assert t2.contains("/m.gguf")
+}
+
+// (f) mic_status_text mapping for 0/1/2/3/99.
+test "menu mic status text mapping" {
+    assert vox.menu.mic_status_text(3) == "Microphone: granted ✓"
+    assert vox.menu.mic_status_text(0) == "Microphone: not asked yet"
+    assert vox.menu.mic_status_text(2) == "Microphone: denied — enable in Settings"
+    assert vox.menu.mic_status_text(1) == "Microphone: restricted by policy"
+    assert vox.menu.mic_status_text(99) == "Microphone: unknown status"
+    assert vox.menu.ax_status_text(true) == "Accessibility: granted ✓"
+    assert vox.menu.ax_status_text(false) == "Accessibility: not granted — Fn won't work"
+    assert vox.menu.engine_status_text(true, false) == "Engine: ready ✓"
+    assert vox.menu.engine_status_text(false, true) == "Engine: failed to load — see vox.log"
+    assert vox.menu.engine_status_text(false, false) == "Engine: loading model…"
+    assert vox.menu.tap_status_text(true, true) == "Fn tap: listening ✓"
+    assert vox.menu.tap_status_text(false, false) == "Fn tap: waiting for Accessibility"
+    assert vox.menu.tap_status_text(true, false) == "Fn tap: not installed"
+}

@@ -1,0 +1,72 @@
+namespace vox.log_tests
+
+test "trunc msg caps oversize input" {
+    assert vox.log.trunc_msg("hello") == "hello"
+    let exact = std.text.repeat("a", 4000u64)
+    assert vox.log.trunc_msg(exact.clone()).len() == 4000u64
+    let big = std.text.repeat("b", 9000u64)
+    let t = vox.log.trunc_msg(big)
+    assert t.len() <= 4010u64
+    assert t.ends_with("…[trunc]")
+    assert t.starts_with("bbbb")
+}
+
+test "trunc msg keeps boundary and short strings" {
+    let s3999 = std.text.repeat("c", 3999u64)
+    assert vox.log.trunc_msg(s3999.clone()) == s3999
+    assert vox.log.trunc_msg("").is_empty()
+}
+
+test "log file path follows config share dir shape" {
+    provide { std.sys.Env.Test } {
+        let p = vox.log.log_file_path()
+        assert p.ends_with("/.local/share/vox/vox.log")
+        assert vox.log.log_dir_path().ends_with("/.local/share/vox")
+    }
+}
+
+test "verbose gate off by default" {
+    provide { std.sys.Env.Test } {
+        assert !vox.log.verbose_enabled()
+    }
+}
+
+test "log line file appends via memfs precomputed" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        let _r = try std.sys.Fs.create_dir_mode("/lg", 448u32)
+        assert _r.is_ok()
+        vox.log.log_line_file_precomputed("hello checkpoint", "/lg", "/lg/vox.log")
+        vox.log.log_line_file_precomputed("second line", "/lg", "/lg/vox.log")
+        let got = std.sys.Fs.read_text("/lg/vox.log")?
+        assert got.contains("hello checkpoint")
+        assert got.contains("second line")
+    }
+    }
+}
+
+test "log line file failure never crashes caller" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        // Parent dir does not exist: open fails, swallowed, fn returns.
+        vox.log.log_line_file_precomputed("lost line", "/nope", "/nope/vox.log")
+        assert true
+    }
+    }
+}
+
+test "pcm from copied clamps and preserves prefix" {
+    let src: Vec<f32> = Vec.filled(5u64, 0.0)
+    src.items.set(0u64, 1.5)
+    src.items.set(4u64, -2.5)
+    let out = vox.controller.pcm_from_copied(src.clone(), 5u64)
+    assert out.len() == 5u64
+    assert out.get_cloned(0u64) == .Some(1.5)
+    assert out.get_cloned(4u64) == .Some(-2.5)
+    let short = vox.controller.pcm_from_copied(src.clone(), 2u64)
+    assert short.len() == 2u64
+    let over = vox.controller.pcm_from_copied(src.clone(), 999u64)
+    assert over.len() == 5u64
+    let empty = vox.controller.pcm_from_copied(src.clone(), 0u64)
+    assert empty.len() == 0u64
+}

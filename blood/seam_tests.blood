@@ -12,7 +12,7 @@ test "tap core fn-down begins recording and hud recording mode" {
     provide { std.mem.Arena } {
     provide { vox.VoxSys } {
     provide { vox.Prewarmer } {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let cfg = vox.config.defaults()
         let st = vox.controller.fresh_state(cfg)
         let raw = std.hot.try_box_new_shared(move st)

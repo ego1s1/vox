@@ -286,3 +286,131 @@ rc0 raw/final equal to baseline, `--shim-probe2` rc0
 `rec_after_down=true hud_rec=true rec_after_up=false`, GUI alive at 3 s
 (rc124), `make blood-app` codesign verify ok. No behavior changes beyond
 the prewarm-path parity above.
+
+## Logging: persistent vox.log (2026-12-29 speak crash)
+
+Crash: `~/Library/Logs/DiagnosticReports/vox-2026-12-29-131740.ips`
+(EXC_BAD_ACCESS SIGSEGV, faulting thread 10 — unnamed pthread, ~80 s after
+launch; main thread was relaying a tap event, not faulting).
+
+- **File**: `~/.local/share/vox/vox.log` (mode 0600, dir `0700`-style via
+  `make_dir_all`). Every Blood `log_line_file` line and every shim `vlog()`
+  line lands there AND on stderr (parity). Appends are open/write/close
+  per line — no shared fd, safe from main/worker/tap threads. File-write
+  failure is swallowed (logging never crashes/fails a caller); shim with
+  `HOME` unset logs to stderr only.
+- **Verbose gate**: high-frequency checkpoints (tap events, live
+  snapshots, cadence) are `vlog_verbose` no-ops unless `VOX_VERBOSE=1`.
+  Normal checkpoints (begin/end, worker job, run_once begin/after via
+  `run_once_logged`, deliver, GUI startup, engine load, menu entries,
+  claim Busy/Invalid) always log. `--bench` passes empty log paths, so
+  bench stdout/stderr parity holds by construction (verified vs
+  `baseline-out/Vox.app`: 3 runs raw/final identical, prewarm lines same).
+- **Truncation**: `vox.log.trunc_msg` caps messages at 4000 bytes
+  (+ `…[trunc]`) so a garbage huge string cannot wedge the logger.
+- **Last-line rule**: checkpoints bracket every risky FFI call
+  (audio_stop/pcm_copy/run), so on crash the tail of vox.log names the
+  step that never returned.
+
+### Crash verdict (symbol mapping, preliminary)
+
+The shipped .app binary UUID (`e8d3548e…`, stripped) differs from a fresh
+`--symbols` build (`7fcbfd79…`), so ips offsets do not map by address
+against the new binary. Offset-space mapping (image base `0x100000000`,
+__text at `0x100001480` in both) against `/tmp/vox-sym` is also
+inconclusive at instruction level without the original symbol table:
+faulting frames land in Blood runtime (`std.rt`/`std.tasks` pool code),
+consistent with a pool-worker thread dying inside runtime bookkeeping
+rather than inside `transcribe_run` — but this is NOT proof. The new
+vox.log trail (last checkpoint before death) is the intended evidence;
+re-crash with the shipped build + `blood build --symbols` of THIS source
+to symbolicate exactly.
+
+### Definite bug fixed: PCM copy-out length
+
+Probe-verified on blood-0.0.26: `Vec.with_capacity(n)` has `len==0`;
+an `@ptr` FFI copy writes into spare capacity and `len` stays 0
+(probe: `after len=0 cap=6 written=3`), while a pre-filled
+`Vec.filled(n, 0.0)` reads back correctly (`e0=10.0 e2=30.0`).
+`hook_end`/`hook_tap_core` built `pcm_buf` with `with_capacity(n)` then
+copied — every dictation therefore had length 0 and was dropped as
+silence (`pcm_dropped`); live snapshots inferred on zero-padding.
+Fix: `Vec.filled(n, 0.0)` + `pcm_from_copied` clamp (also guards
+`plen>cap` / `copied>cap`, error case 5). Shim `pcm_copy` already
+respected `cap` (`min(cap, src.size())`) — the bug was Blood-side len.
+This explains silent no-output dictation; whether it also caused the
+13:17 SIGSEGV is unproven — the FAULTING thread was a pool thread, so
+treat the crash as still-open pending a vox.log-tailed retest.
+
+### Error cases (all logged with codes, never silent)
+
+1. Malformed/absent config, missing model, `session_none` — `load_config_with_log`, engine-load status, `run_once session_none`.
+2. FFI status != Ok (run/load/init) — run_once result + engine load status lines.
+3. Empty/short/silent PCM (<8000 pad, dropped-silence) — pcm_copy lengths + drop path.
+4. Vocab arena empty/failure addr==0 — `run_once begin vocab=N` (addr 0 handled in `run_once`).
+5. Audio stop timeout / snapshot gate false / plen>cap — shim stop timeout line kept; gate_skip + clamp logging.
+6. Box Busy/Invalid claims on tap thread — `claim Busy/Invalid` lines.
+7. Log write itself failing — swallowed by design; `make_dir_all` fix (single-level `create_dir_mode` failed on fresh HOME).
+8. Oversize/garbage strings — `trunc_msg` 4000-byte cap.
+
+## Permissions & menu diagnostics (2026-12-29 menu-bar crashfix)
+
+Symptom: Fn did nothing, menu-bar icon was a static ellipsis, clicking
+it did nothing useful — "same permission issue". Root causes fixed (all
+in the Blood+shim layer; upstream vox.mm had none of these):
+
+1. **No menu was ever pushed at launch.** `_statusItem.menu` stayed nil
+   until some toggle/open/reload rebuilt it; the 1s permission poll
+   only installed the tap. Fix: `applicationDidFinishLaunching` calls
+   `notifyStatusChanged` → Blood `vox_on_status_changed` right after
+   `setupStatusItem` (the launch `menu set_items rendered=21` log line
+   proves the push). The poll timer now compares packed ax/mic/tap and
+   notifies Blood on change only (cheap, no per-tick rebuild/log), and
+   never invalidates on trust.
+2. **`tap_ready` was hardcoded `false`** in every live menu build, so a
+   rebuilt menu forever said "Waiting for Accessibility…". Fix:
+   `controller.current_diag` reads live shim probes
+   (`vox_ax_trusted`/`vox_mic_status`/`vox_tap_installed`); all live
+   paths build via `menu.menu_state_ex(..., current_diag(...))`.
+3. **`CtrlState.ready` was never set true** (icon ready stayed false →
+   ellipsis.circle forever; header said "Loading…" forever). Fix:
+   `controller.mark_engine_loaded` after engine load + honest
+   `engine load ok|FAILED` logging; `CtrlState.engine_failed` field
+   threads the outcome; pre-app-run `vox_set_icon` is no longer
+   clobbered by `setupStatusItem` (reads the probe state).
+4. **Poll never notified Blood** (see 1). The prompt-variant
+   `AXIsProcessTrustedWithOptions(prompt:YES)` runs **only** at launch
+   (upstream parity); poll/menu paths use the no-prompt getter only.
+
+Menu now shows live diagnostics (senpai-requested deviation beyond
+upstream menu parity — deliberate): header reflects engine/AX/tap
+state; four disabled status lines (Accessibility / Microphone /
+Engine / Fn tap, text owned solely by `menu.blood` pure helpers);
+fix items — "Open Accessibility settings…" / "Open Microphone
+settings…" (System Settings privacy panes), "Retry Fn tap" (only when
+AX granted but tap missing; manual-only, never timer-spammed),
+"Copy diagnostics" (plain-text report to clipboard), "Reveal vox.log
+in Finder" — then Open config / Reload / Quit as before. All
+NSStatusItem/NSMenu mutation stays on the main queue (invariant
+commented at each hop). `VOX_VERBOSE=1` gates the high-frequency tap
+checkpoint lines in vox.log; the status_changed summary line is
+always logged.
+
+Signing: `blood-app` still signs **ad-hoc** (`--sign -`). The upstream
+APP target's "Vox Local Signing" identity lives in
+`~/Library/Keychains/vox-codesign.keychain-db`, which **does not exist
+on this host** (checked 2026-12-29; no Makefile change made). Ad-hoc
+re-signing invalidates TCC grants every rebuild, so after each
+`make blood-app` re-enable VoxBlood under Accessibility + Microphone
+in System Settings. Deliver/install the .app at a STABLE path
+(`~/git/vox-blood/VoxBlood.app`, never /tmp).
+
+Manual retest (senpai): click the waveform icon in the menu bar →
+check the Accessibility/Microphone/Engine/Fn-tap lines → if
+Accessibility shows "not granted", click "Open Accessibility
+settings…", enable **VoxBlood** (`~/git/vox-blood/VoxBlood.app`),
+keep VoxBlood running — the menu should flip to "listening ✓" and
+the header to Ready within ~1s (poll), icon becomes the waveform.
+Hold Fn to dictate. If the menu still misbehaves, "Copy diagnostics"
+and paste it, or open "Reveal vox.log in Finder" and check the tail
+(`status_changed` / `menu set_items rendered=` lines name the state).

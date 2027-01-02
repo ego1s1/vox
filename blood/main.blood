@@ -146,6 +146,14 @@ shareable extern service VoxSys {
     fn vox_menu_drops() -> i32 = "vox_menu_drops"
     fn vox_menu_probe_enabled_packed() -> i32 = "vox_menu_probe_enabled_packed"
     fn vox_last_open_result() -> i32 = "vox_last_open_result"
+    fn vox_ax_trusted() -> bool = "vox_ax_trusted"
+    fn vox_mic_status() -> i32 = "vox_mic_status"
+    fn vox_tap_installed() -> bool = "vox_tap_installed"
+    fn vox_bundle_path() -> std.ffi.CStr = "vox_bundle_path"
+    fn vox_open_permissions_screen(which: i32) -> i32 = "vox_open_permissions_screen"
+    fn vox_last_perm_result() -> i32 = "vox_last_perm_result"
+    fn vox_reveal_in_finder(path: std.ffi.CStr) -> i32 = "vox_reveal_in_finder"
+    fn vox_last_reveal_result() -> i32 = "vox_last_reveal_result"
 }
 
 // --history helpers (slice1 ownership; atoi mirrors upstream argc parse).
@@ -317,7 +325,7 @@ fn bench(wav_path: str, cold: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
                 let _ = prewarm_sync(sess, long_b, true, true, true, mono_ns())
             }
             let t0 = mono_ns()
-            let res = vox.engine.run_once(mut eng, pcm_orig.clone(), cfg.vocabulary.clone())?
+            let res = vox.engine.run_once_logged(mut eng, pcm_orig.clone(), cfg.vocabulary.clone(), "", "")?
             let wall_ms = ((mono_ns() - t0).to_f64()) / 1000000.0
             let (raw, mel, enc, dec) = match res {
                 .Some(r) => (r.text.clone(), r.mel_ms, r.encode_ms, r.decode_ms),
@@ -436,7 +444,7 @@ pub fn run_probe2() -> u8 needs { VoxSys, Prewarmer, std.sys.Stdio, std.mem.Aren
         let tk = fork {
             provide { std.mem.Arena } {
                 let eng_local = empty_eng
-                vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+                vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone(), "", "") ?? 6u8
             }
         }
         let _ = vox.controller.teardown(handle)
@@ -602,6 +610,65 @@ pub fn vox_menu_probe_enabled_flags() -> (i32, i32) needs { VoxSys } {
     (packed & 1, (packed >> 1) & 1)
 }
 
+// --menu-probe3 (2026-12-29 crashfix): diagnostic menu end-to-end,
+// app-less (probe-safe contract: open/reveal return result 2 without
+// a running app). Asserts: diag menu renders offscreen; Retry kind10
+// appears exactly when AX trusted && tap missing; kinds 7/9 drive the
+// real Blood exports via vox_menu_action_for_test and land on
+// vox_last_perm_result/vox_last_reveal_result == 2; kind8 copy-diag
+// and kind10 retry-tap exports return 0. One summary line; rc0 iff all.
+pub fn run_menu_probe3() -> u8 needs { VoxSys, vox.transcribe_svc.EnvSet, std.sys.Stdio, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let home = "/tmp/vox-menu-probe3-home"
+    let _md = try std.sys.Fs.make_dir_all("/tmp/vox-menu-probe3-home/.config/vox")
+    let _ = _md
+    let hn = std.ffi.CStr.from_str("HOME")?
+    let hv = std.ffi.CStr.from_str(home)?
+    let _sr = vox.transcribe_svc.EnvSet.setenv(hn, hv, 1)
+    let _ = _sr
+    let cfg0 = vox.config.defaults()
+    let st = vox.controller.fresh_state(cfg0.clone())
+    let raw = std.hot.try_box_new_shared(move st)
+    let handle: u64 = match raw {
+        .Ok(h) => h,
+        .Err(st2) => {
+            let _c = vox.controller.consume_back(.Some(st2))
+            std.sys.Stdio.write_out("menu_probe3 box FAILED\n")?
+            return 9u8
+        },
+    }
+    // (1) Denied diag menu renders offscreen at full length.
+    let diag1 = vox.menu.Diag { ax_trusted: false, mic_status: 2, tap_installed: false, engine_ready: true, engine_failed: false, show_details: true }
+    let items1 = vox.menu.menu_state_ex(cfg0.clone(), [], 0, 0, diag1)
+    let n1 = items1.len()
+    let (packed1, _t1) = pack_menu(items1.clone())?
+    let rendered1 = VoxSys.vox_menu_probe_render(packed1, packed1.len().to_i32())
+    let ax_item: i64 = 0i64
+    let mic_item: i64 = 0i64
+    for it in items1 {
+        if it.kind == 7 && it.id == 0 { ax_item = 1i64 }
+        if it.kind == 7 && it.id == 1 { mic_item = 1i64 }
+    }
+    // (2) AX granted + tap missing: exactly one Retry (kind 10).
+    let diag2 = vox.menu.Diag { ax_trusted: true, mic_status: 3, tap_installed: false, engine_ready: true, engine_failed: false, show_details: true }
+    let items2 = vox.menu.menu_state_ex(cfg0.clone(), [], 0, 0, diag2)
+    let retry_n: i64 = 0i64
+    for it in items2 {
+        if it.kind == 10 { retry_n += 1i64 }
+    }
+    // (3)-(7) Real export dispatch through the shim action seam.
+    let rc_perm_ax = VoxSys.vox_menu_action_for_test(7, 0, 0, handle)
+    let perm_ax = VoxSys.vox_last_perm_result()
+    let rc_perm_mic = VoxSys.vox_menu_action_for_test(7, 1, 0, handle)
+    let perm_mic = VoxSys.vox_last_perm_result()
+    let rc_reveal = VoxSys.vox_menu_action_for_test(9, -1, 0, handle)
+    let reveal = VoxSys.vox_last_reveal_result()
+    let rc_copy = VoxSys.vox_menu_action_for_test(8, -1, 0, handle)
+    let rc_retry = VoxSys.vox_menu_action_for_test(10, -1, 0, handle)
+    std.sys.Stdio.write_out("menu_probe3 ax_item=$ax_item mic_item=$mic_item retry_present=$retry_n perm_ax=$rc_perm_ax/$perm_ax perm_mic=$rc_perm_mic/$perm_mic reveal=$rc_reveal/$reveal copy_rc=$rc_copy retry_rc=$rc_retry rendered=$rendered1 len=$n1\n")?
+    let ok = rendered1 == n1.to_i32() && ax_item == 1i64 && mic_item == 1i64 && retry_n == 1i64 && rc_perm_ax == 0 && perm_ax == 2 && rc_perm_mic == 0 && perm_mic == 2 && rc_reveal == 0 && reveal == 2 && rc_copy == 0 && rc_retry == 0
+    if ok { 0u8 } else { 4u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
     provide { std.sys.Clock.Live } {
@@ -654,6 +721,9 @@ pub fn main() -> u8 {
             if a0 == "--menu-probe2" {
                 return try { run_menu_probe2()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
             }
+            if a0 == "--menu-probe3" {
+                return try { run_menu_probe3()? } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 2 }
+            }
         }
         // GUI path: build controller state, hand the opaque handle to the
         // shim (accessory app + [app run]). Blocks until quit. The engine
@@ -663,27 +733,51 @@ pub fn main() -> u8 {
         // NOT return until vox_app_run returns. Single fork level: main
         // forks worker_body directly (worker_loop's internal fork+join
         // would double-fork and trips worker_violation).
+        vox.log.log_line("main GUI start argc=${args.len()}")
+        vox.config.load_config_with_log()
         let cfg = vox.config.load_config()
+        let cfg_path = vox.config.config_file_path()
+        let cfg_exists = try { std.sys.Fs.exists(cfg_path.clone())? } catch { std.sys.IoError { .. } => false }
+        vox.log.log_line_file("main GUI cfg show_menu_bar=${cfg.show_menu_bar} cfg_exists=$cfg_exists cfg_path=$cfg_path model=${cfg.model_path} ane=${cfg.ane_dir}")
         let st = vox.controller.fresh_state(cfg.clone())
         let raw = std.hot.try_box_new_shared(move st)
         match raw {
             .Ok(handle) => {
                 let _ = vox.controller.wire_after_box(handle)
                 let eng_load = try { vox.engine.load(cfg.model_path.clone(), cfg.ane_dir.clone())? } catch { std.Malformed { .. } => Result<vox.engine.Engine, i32>.Err(3) }
-                let engine = match eng_load {
-                    .Ok(e) => e,
-                    .Err(_code) => vox.engine.Engine { model: .None, session: .None },
+                let (engine, eng_failed) = match eng_load {
+                    .Ok(e) => (e, false),
+                    .Err(code) => {
+                        vox.log.log_line_file("engine load failed status=$code (error case 2)")
+                        (vox.engine.Engine { model: .None, session: .None }, true)
+                    },
                 }
+                let eng_ready = engine.session.is_some()
+                let eng_failed = eng_failed || !eng_ready
+                if eng_ready {
+                    vox.log.log_line_file("engine load ok session_some=true")
+                } else {
+                    vox.log.log_line_file("engine load FAILED status=none session_some=false")
+                }
+                let _mk = vox.controller.mark_engine_loaded(handle, eng_ready, eng_failed)
+                let _ = _mk
+                VoxSys.vox_set_icon(false, eng_ready)
+                vox.log.log_line_file("diag ax=${VoxSys.vox_ax_trusted()} mic=${VoxSys.vox_mic_status()} tap=${VoxSys.vox_tap_installed()} engine_ready=$eng_ready engine_failed=$eng_failed")
                 let hist_dir = vox.config.history_dir()
                 let hist_path = vox.config.history_file_path()
+                let _log_dir = vox.log.log_dir_path()
+                let _log_path = vox.log.log_file_path()
+                vox.log.log_line_file("main GUI worker fork starting log_path=$_log_path hist=$hist_path")
                 let out: u8 = scope {
                     let tk = fork {
                         provide { std.mem.Arena } {
                             let eng_local = engine
-                            vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone()) ?? 6u8
+                            vox.controller.worker_body(handle, mut eng_local, hist_dir.clone(), hist_path.clone(), _log_dir.clone(), _log_path.clone()) ?? 6u8
                         }
                     }
+                    vox.log.log_line_file("main GUI worker fork started")
                     let rc = VoxSys.vox_app_run(handle, cfg.show_menu_bar)
+                    vox.log.log_line_file("main GUI vox_app_run returned rc=$rc")
                     let _ = vox.controller.teardown(handle)
                     let joined = std.tasks.Task.join_ok(move tk)
                     let _j = joined
